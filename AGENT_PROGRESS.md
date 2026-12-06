@@ -1,5 +1,20 @@
 # Agent Work Progress
 
+## WP-S3 — Early first-chunk clause splitting
+
+- Added a shared `StreamSentenceSplitter` for Gemini and Ollama incremental text.
+- The first chunk now flushes at a comma, semicolon, colon, or em-dash after
+  `EARLY_CLAUSE_WORD_THRESHOLD=5` words, or at a sentence boundary.
+- Later chunks split on sentence boundaries only. Danda and Gurmukhi danda
+  handling remain supported.
+- Added protected handling for decimal numbers, thousands separators,
+  abbreviations, and HTTP/HTTPS/WWW URLs.
+- Verified `python -m pytest tests -q` (170 passed, 1 skipped, 16 subtests),
+  `npm run test:electron` (2 passed), `npm run build`, and `git diff --check`.
+- **Not verified:** real-hardware ear test for choppiness and live Gemini/Ollama
+  streaming behavior. The threshold remains at 5 words and will need listening
+  verification before any future adjustment.
+
 ## WP-S2 — Gemini streaming
 
 - Added `LLMManager.stream_response()` using `generate_content_stream` in a

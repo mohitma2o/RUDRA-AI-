@@ -25,6 +25,97 @@ OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/chat"
 # Sentence boundary: after .!?  or Devanagari danda  or newline, followed by whitespace
 SENT_END = re.compile(r"(?<=[.!?\u0964\n])\s+")
 
+EARLY_CLAUSE_WORD_THRESHOLD = 5
+EARLY_CLAUSE_BOUNDARIES = frozenset(",;:\u2014\u060c\u061b")
+SENTENCE_BOUNDARIES = frozenset(".!?\u0964\u0965\n")
+COMMON_ABBREVIATIONS = frozenset({
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st",
+    "e.g", "i.e", "etc", "vs", "no",
+})
+
+
+class StreamSentenceSplitter:
+    """Incrementally split streamed reply text without cutting protected spans."""
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.first_chunk_pending = True
+
+    def _inside_url_or_number(self, text: str, index: int) -> bool:
+        char = text[index]
+        if char.isdigit():
+            return True
+        if char == ",":
+            left = index - 1 >= 0 and text[index - 1].isdigit()
+            right = index + 1 < len(text) and text[index + 1].isdigit()
+            if left and right:
+                return True
+        if char == ".":
+            left = index - 1 >= 0 and text[index - 1].isdigit()
+            right = index + 1 < len(text) and text[index + 1].isdigit()
+            if left and right:
+                return True
+            start = max(0, text.rfind("\n", 0, index) + 1)
+            line = text[start:index + 1]
+            if "http://" in line.lower() or "https://" in line.lower() or "www." in line.lower():
+                return True
+        return False
+
+    def _is_abbreviation(self, text: str, index: int) -> bool:
+        if text[index] != ".":
+            return False
+        start = max(0, index)
+        while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "._"):
+            start -= 1
+        word = text[start:index].lower().strip(".")
+        return word in COMMON_ABBREVIATIONS
+
+    def feed(self, text: str) -> list[str]:
+        if not text:
+            return []
+        self.buffer += text
+        complete: list[str] = []
+
+        while True:
+            split_at = None
+            for index, char in enumerate(self.buffer):
+                if self._inside_url_or_number(self.buffer, index) or self._is_abbreviation(self.buffer, index):
+                    continue
+
+                is_sentence = char in SENTENCE_BOUNDARIES
+                is_first_clause = (
+                    self.first_chunk_pending
+                    and char in EARLY_CLAUSE_BOUNDARIES
+                )
+                if not is_sentence and not is_first_clause:
+                    continue
+
+                if is_first_clause:
+                    prefix = self.buffer[:index].strip()
+                    word_count = len(re.findall(r"[^\W\d_]+(?:['-][^\W\d_]+)*|\d+(?:[.,]\d+)*", prefix, re.UNICODE))
+                    if word_count < EARLY_CLAUSE_WORD_THRESHOLD:
+                        continue
+
+                split_at = index + 1
+                break
+
+            if split_at is None:
+                break
+            sentence = self.buffer[:split_at].strip()
+            self.buffer = self.buffer[split_at:].lstrip()
+            if sentence:
+                complete.append(sentence)
+                if split_at:
+                    self.first_chunk_pending = False
+            if not self.buffer:
+                break
+        return complete
+
+    def finish(self) -> list[str]:
+        sentence = self.buffer.strip()
+        self.buffer = ""
+        return [sentence] if sentence else []
+
 VOICES = {
     "en": "en-IN-NeerjaNeural",
     "hi": "hi-IN-SwaraNeural",
@@ -245,7 +336,7 @@ async def llm_sentences(
                 )
             try:
                 stop_event = threading.Event()
-                buf = ""
+                splitter = StreamSentenceSplitter()
                 stream_method = getattr(llm_manager, "stream_response", None)
                 if callable(stream_method):
                     async for chunk in stream_method(
@@ -253,19 +344,14 @@ async def llm_sentences(
                         SYSTEM,
                         stop_event=stop_event,
                     ):
-                        buf += chunk
                         if timing is not None and started_at is not None:
                             first_token_ms = int((time.monotonic() - started_at) * 1000)
                             timing.setdefault("llm_first_token_ms", first_token_ms)
                             timing.setdefault("timeline_ms", {}).setdefault(
                                 "llm_first_token", first_token_ms
                             )
-                        if SENT_END.search(buf):
-                            *done, buf = SENT_END.split(buf)
-                            for sentence in done:
-                                sentence = sentence.strip()
-                                if sentence:
-                                    await sentence_queue.put(sentence)
+                        for sentence in splitter.feed(chunk):
+                            await sentence_queue.put(sentence)
                 else:
                     # Backward-compatible fake managers used by non-voice callers/tests.
                     reply = await llm_manager.generate_response(history, SYSTEM)
@@ -274,20 +360,18 @@ async def llm_sentences(
                             "llm_first_token_ms",
                             int((time.monotonic() - started_at) * 1000),
                         )
-                    buf = ""
-                    for sentence in SENT_END.split(reply.strip()):
-                        sentence = sentence.strip()
-                        if sentence:
-                            await sentence_queue.put(sentence)
-                if "buf" in locals() and buf.strip():
-                    await sentence_queue.put(buf.strip())
+                    for sentence in splitter.feed(reply):
+                        await sentence_queue.put(sentence)
+                for sentence in splitter.finish():
+                    await sentence_queue.put(sentence)
             except asyncio.CancelledError:
                 if "stop_event" in locals():
                     stop_event.set()
                 raise
             except GeminiUnavailableError:
-                if "buf" in locals() and buf.strip():
-                    await sentence_queue.put(buf.strip())
+                if "splitter" in locals():
+                    for sentence in splitter.finish():
+                        await sentence_queue.put(sentence)
                 raise
             except Exception as exc:
                 raise GeminiUnavailableError(
@@ -323,7 +407,7 @@ async def _ollama_sentences(
             "temperature": 0.5,
         },
     }
-    buf = ""
+    splitter = StreamSentenceSplitter()
     try:
         async with httpx.AsyncClient(timeout=None) as client:
             async with client.stream("POST", OLLAMA_URL, json=payload) as response:
@@ -349,15 +433,10 @@ async def _ollama_sentences(
                         timing.setdefault("timeline_ms", {}).setdefault(
                             "llm_first_token", first_token_ms
                         )
-                    buf += token
-                    if SENT_END.search(buf):
-                        *done, buf = SENT_END.split(buf)
-                        for sentence in done:
-                            sentence = sentence.strip()
-                            if sentence:
-                                await sentence_queue.put(sentence)
-        if buf.strip():
-            await sentence_queue.put(buf.strip())
+                    for sentence in splitter.feed(token):
+                        await sentence_queue.put(sentence)
+        for sentence in splitter.finish():
+            await sentence_queue.put(sentence)
     except asyncio.CancelledError:
         raise
     except httpx.HTTPStatusError as exc:

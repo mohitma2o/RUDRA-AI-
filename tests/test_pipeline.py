@@ -140,6 +140,44 @@ class TestSentenceEnd:
         assert len(parts) == 1  # no sentence boundary
 
 
+class TestEarlyStreamSplitter:
+    def test_english_clause_after_five_words(self):
+        from backend.app.voice.pipeline import StreamSentenceSplitter
+
+        splitter = StreamSentenceSplitter()
+        assert splitter.feed("I can help you with this task, right now.") == [
+            "I can help you with this task,",
+            "right now.",
+        ]
+
+    def test_later_chunks_only_split_on_sentence_end(self):
+        from backend.app.voice.pipeline import StreamSentenceSplitter
+
+        splitter = StreamSentenceSplitter()
+        assert splitter.feed("The answer is clear, and it is useful. More text.") == [
+            "The answer is clear, and it is useful.",
+            "More text.",
+        ]
+
+    def test_number_abbreviation_url_and_scripts_are_protected(self):
+        from backend.app.voice.pipeline import StreamSentenceSplitter
+
+        splitter = StreamSentenceSplitter()
+        text = "The size is 3.5 and 1,000; Dr. Sharma uses https://example.com/a. ठीक है। ਸਹੀ ਹੈ।"
+        chunks = splitter.feed(text)
+        combined = " ".join(chunks) + splitter.buffer
+        assert "3.5" in combined
+        assert "1,000" in combined
+        assert "https://example.com/a" in combined
+
+    def test_short_reply_without_comma_is_one_finish_chunk(self):
+        from backend.app.voice.pipeline import StreamSentenceSplitter
+
+        splitter = StreamSentenceSplitter()
+        assert splitter.feed("Namaste") == []
+        assert splitter.finish() == ["Namaste"]
+
+
 class TestTimeline:
     def test_timeline_marks_are_ordered_and_missing_are_tolerated(self):
         marks = {
