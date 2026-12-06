@@ -154,6 +154,19 @@ async def _startup() -> None:
     # Load & warm STT in background thread
     threading.Thread(target=stt_module.warm_up, daemon=True).start()
 
+    config = _load_config()
+    restored = str(config.get("llm_engine_mode", "CLOUD")).upper()
+    if restored in {"CLOUD", "LOCAL", "AUTO"}:
+        success, message = await _llm_manager.switch_mode(restored)
+        if not success:
+            fallback = "LOCAL" if await _llm_manager._probe_ollama_for_switch() else "CLOUD"
+            if fallback == "CLOUD" and not _llm_manager.gemini_configured:
+                fallback = "LOCAL"
+            fallback_success, fallback_message = await _llm_manager.switch_mode(fallback)
+            if fallback_success:
+                save_user_config({"llm_engine_mode": fallback})
+                print(f"[LLM] Restored {fallback} after startup fallback: {fallback_message}")
+
     if _llm_manager.mode != "LOCAL":
         print("[LLM] Skipping Ollama warm-up in Gemini Cloud mode.")
         return
@@ -553,6 +566,7 @@ FAST_PATH_RULES: list[tuple[re.Pattern, str, Callable[[re.Match], dict]]] = [
 ENGINE_MODE_COMMANDS = (
     (re.compile(r"(?:rudra[,]?\s+)?(?:switch to cloud(?: mode)?|use gemini)[.!?]?"), "CLOUD"),
     (re.compile(r"(?:rudra[,]?\s+)?(?:switch to local(?: mode)?|use ollama)[.!?]?"), "LOCAL"),
+    (re.compile(r"(?:rudra[,]?\s+)?(?:switch to auto(?:matic)?(?: mode)?|use automatic)[.!?]?"), "AUTO"),
 )
 
 
@@ -710,6 +724,7 @@ class Session:
         health = await ollama_health()
         await self.send_json({
             "type": "llm_status",
+            "warming": False,
             "reachable": health["reachable"],
             "model": health["voice_model"],
             "installed": health["voice_model_installed"],
@@ -992,24 +1007,63 @@ class Session:
             self.model = cfg["llm_model"]
             persisted["ollama_voice_model"] = cfg["llm_model"]
         if "engine_mode" in cfg:
-            success, message = await _llm_manager.switch_mode(str(cfg["engine_mode"]))
+            requested = str(cfg["engine_mode"]).upper()
+            await self.send_json({
+                "type": "engine_switch",
+                "requested": requested,
+                "ok": False,
+                "mode": _llm_manager.mode,
+                "switching": True,
+                "message": f"Switching to {requested} mode.",
+            })
+            success, message = await _llm_manager.switch_mode(requested)
+            await self.send_json({
+                "type": "engine_switch",
+                "requested": requested,
+                "ok": success,
+                "mode": _llm_manager.mode,
+                "switching": False,
+                "message": message,
+            })
             if success:
                 persisted["llm_engine_mode"] = _llm_manager.mode
-            else:
-                await self.send_json({
-                    "type": "error",
-                    "code": "engine_mode_unavailable",
-                    "message": message,
-                })
+                if _llm_manager.mode == "LOCAL":
+                    await self.send_json({
+                        "type": "llm_status",
+                        "warming": True,
+                        "engine_mode": "LOCAL",
+                    })
+                    warm_ok, warm_message = await _llm_manager.warm_voice_model(self.model)
+                    await self.push_llm_status()
         if persisted:
             save_user_config(persisted)
         if "engine_mode" in cfg:
             await self.push_llm_status()
 
     async def change_engine_mode(self, mode: str, language: str) -> None:
-        success, message = await _llm_manager.switch_mode(mode)
+        requested = str(mode).upper()
+        await self.send_json({
+            "type": "engine_switch",
+            "requested": requested,
+            "ok": False,
+            "mode": _llm_manager.mode,
+            "switching": True,
+            "message": f"Switching to {requested} mode.",
+        })
+        success, message = await _llm_manager.switch_mode(requested)
+        await self.send_json({
+            "type": "engine_switch",
+            "requested": requested,
+            "ok": success,
+            "mode": _llm_manager.mode,
+            "switching": False,
+            "message": message,
+        })
         if success:
             save_user_config({"llm_engine_mode": _llm_manager.mode})
+            if _llm_manager.mode == "LOCAL":
+                await self.send_json({"type": "llm_status", "warming": True, "engine_mode": "LOCAL"})
+                await _llm_manager.warm_voice_model(self.model)
             await self.push_llm_status()
         await self.speak_direct_reply(message, language)
 

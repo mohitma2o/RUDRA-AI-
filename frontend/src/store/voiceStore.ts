@@ -16,7 +16,8 @@ export interface LLMStatus {
   model: string;
   installed: boolean;
   gemini_configured?: boolean;
-  engine_mode?: 'CLOUD' | 'LOCAL';
+  engine_mode?: 'CLOUD' | 'LOCAL' | 'AUTO';
+  warming?: boolean;
   error?: string | null;
   doc_model?: string;
   doc_model_installed?: boolean;
@@ -78,12 +79,13 @@ export interface VoiceStore {
   isMicMuted: boolean;
   history: HistoryItem[];
   confirmPrompt: { tool: string; args: Record<string, any> } | null;
+  engineSwitching: boolean;
   settings: {
     language: string;
     voice: string;
     llm_model: string;
     stt_model: string;
-    engine_mode: 'CLOUD' | 'LOCAL';
+    engine_mode: 'CLOUD' | 'LOCAL' | 'AUTO';
   };
 
   setState: (state: VoiceState) => void;
@@ -104,6 +106,7 @@ export interface VoiceStore {
   setAudioLevel: (level: number) => void;
   setMicMuted: (muted: boolean) => void;
   setConfirmPrompt: (data: { tool: string; args: Record<string, any> } | null) => void;
+  setEngineSwitching: (switching: boolean) => void;
   updateSettings: (newSettings: Partial<VoiceStore['settings']>) => void;
   resetTurn: () => void;
 }
@@ -131,6 +134,7 @@ export const useVoiceStore = create<VoiceStore>((set) => ({
   isMicMuted: false,
   history: [],
   confirmPrompt: null,
+  engineSwitching: false,
   settings: {
     language: 'auto',
     voice: '',
@@ -203,6 +207,7 @@ export const useVoiceStore = create<VoiceStore>((set) => ({
   setAudioLevel: (audioLevel) => set({ audioLevel }),
   setMicMuted: (isMicMuted) => set({ isMicMuted }),
   setConfirmPrompt: (confirmPrompt) => set({ confirmPrompt }),
+  setEngineSwitching: (engineSwitching) => set({ engineSwitching }),
   updateSettings: (newSettings) =>
     set((s) => ({
       settings: { ...s.settings, ...newSettings },

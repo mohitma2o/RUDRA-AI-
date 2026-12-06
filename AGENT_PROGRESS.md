@@ -1,5 +1,23 @@
 # Agent Work Progress
 
+## FINAL-F1 — Reliable engine switching
+
+- Made the backend the engine-mode authority and added `engine_switch`
+  switching/confirmation responses for toggle and voice-command changes.
+- Added Cloud, Local, and opt-in Automatic modes. Automatic mode uses Gemini
+  first and falls back to Ollama only when Gemini fails before producing a chunk.
+- Local switching now starts Ollama when an executable is found, polls for up to
+  10 seconds, and runs a separate longer warm request in the background.
+- Settings changes now send a key-diff instead of the complete settings object,
+  preventing language/model updates from re-running engine switches.
+- The HUD has a switching state, restores the server-confirmed mode on failure,
+  and exposes Automatic mode.
+- Startup restores the persisted mode and falls back to an available provider.
+- Verified `python -m pytest tests -q` (173 passed, 1 skipped, 16 subtests),
+  `npm run test:electron` (2 passed), `npm run build`, and `git diff --check`.
+- **Not verified:** live Ollama auto-start/warm-up, physical Cloud/Local
+  switching, real Gemini 429/failover, and restart fallback on stage hardware.
+
 ## Gemini key recovery fix
 
 - Identified the live Cloud failure as `API_KEY_INVALID`; the saved key format

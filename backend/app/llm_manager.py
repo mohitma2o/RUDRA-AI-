@@ -5,6 +5,9 @@ import base64
 import os
 import threading
 import time
+import shutil
+import subprocess
+from pathlib import Path
 
 import httpx
 import psutil
@@ -48,7 +51,7 @@ class LLMManager:
         self._gemini_api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._gemini_client = None
         configured_mode = (mode or "CLOUD").upper()
-        self._mode = configured_mode if configured_mode in {"CLOUD", "LOCAL"} else "CLOUD"
+        self._mode = configured_mode if configured_mode in {"CLOUD", "LOCAL", "AUTO"} else "CLOUD"
         self._cloud_state_lock = threading.Lock()
         self._cloud_failure_count = 0
         self._cloud_circuit_open_until = 0.0
@@ -66,25 +69,101 @@ class LLMManager:
     def mode(self) -> str:
         return self._mode
 
+    async def _probe_ollama_for_switch(self) -> bool:
+        try:
+            models = await asyncio.wait_for(self.get_installed_models(), timeout=3.0)
+            return bool(models)
+        except (TimeoutError, httpx.RequestError, httpx.HTTPStatusError, ValueError):
+            return False
+
+    def _try_start_ollama(self) -> bool:
+        executable = shutil.which("ollama")
+        if not executable and os.name == "nt":
+            candidates = [
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Ollama" / "ollama.exe",
+                Path("C:/Users") / os.environ.get("USERNAME", "") / "AppData/Local/Programs/Ollama/ollama.exe",
+            ]
+            executable = next((str(p) for p in candidates if p.is_file()), None)
+        if not executable:
+            return False
+        try:
+            subprocess.Popen(
+                [executable, "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.DETACHED_PROCESS if os.name == "nt" else 0,
+            )
+            return True
+        except OSError:
+            return False
+
+    async def warm_voice_model(self, model: str) -> tuple[bool, str]:
+        """Keep the configured voice model resident; use a longer warm timeout."""
+        payload = {
+            "model": model,
+            "stream": False,
+            "keep_alive": "30m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": {"num_predict": 1, "num_ctx": 512},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                response = await client.post(f"{self.host}/api/chat", json=payload)
+                response.raise_for_status()
+            return True, "ready"
+        except (TimeoutError, httpx.RequestError, httpx.HTTPStatusError) as exc:
+            return False, f"warm-up failed: {type(exc).__name__}"
+
     async def switch_mode(self, mode: str) -> tuple[bool, str]:
         if not isinstance(mode, str):
             return False, "Unknown engine mode."
         selected_mode = mode.upper()
-        if selected_mode not in {"CLOUD", "LOCAL"}:
+        if selected_mode not in {"CLOUD", "LOCAL", "AUTO"}:
             return False, "Unknown engine mode."
         if selected_mode == "CLOUD" and not self.gemini_configured:
             return False, (
                 "Gemini API key is missing. Please set it in Settings. Cloud mode "
                 "remains selected; assistant replies are unavailable until a valid key is added."
             )
+        if selected_mode == "AUTO":
+            ollama_ok = await self._probe_ollama_for_switch()
+            if not self.gemini_configured and not ollama_ok:
+                return False, "Neither Gemini nor Ollama is available. Add a Gemini key or start Ollama."
+            self._mode = "AUTO"
+            if ollama_ok:
+                return True, "Switched to Automatic Mode. Gemini will be tried first."
+            return True, "Switched to Automatic Mode. Ollama is unavailable; Gemini will be used if it responds."
         if selected_mode == "LOCAL":
+            models = None
             try:
-                await asyncio.wait_for(self.get_installed_models(), timeout=3.0)
+                models = await asyncio.wait_for(self.get_installed_models(), timeout=3.0)
             except (TimeoutError, httpx.RequestError, httpx.HTTPStatusError, ValueError):
+                started = await asyncio.to_thread(self._try_start_ollama)
+                if started:
+                    for _ in range(10):
+                        await asyncio.sleep(0.5)
+                        try:
+                            models = await asyncio.wait_for(self.get_installed_models(), timeout=1.0)
+                        except (TimeoutError, httpx.RequestError, httpx.HTTPStatusError, ValueError):
+                            continue
+                        if models:
+                            self._mode = "LOCAL"
+                            return True, "Ollama started and Local mode is ready."
+                    return False, (
+                        "Ollama could not be reached within 10 seconds after startup. "
+                        "Check Ollama and try Local mode again."
+                    )
+                models = None
+            if models is None:
                 return False, (
-                    "Ollama is not responding on localhost:11434 within 3 seconds. "
-                    "Start Ollama before switching to Local mode."
+                    "Ollama is not responding within 3 seconds and could not be started. "
+                    "Install or start Ollama, then try Local mode again."
                 )
+            if not models:
+                return False, "Ollama is running but no voice model is installed."
+            self._mode = "LOCAL"
+            return True, "Switched to Local Ollama Mode."
         self._mode = selected_mode
         if selected_mode == "CLOUD":
             return True, "Switched to Gemini Cloud Mode."

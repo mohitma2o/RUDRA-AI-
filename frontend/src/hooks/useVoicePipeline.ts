@@ -108,10 +108,18 @@ export function useVoicePipeline() {
     let token = '';
     let socket: WebSocket | null = null;
     let settingsReady = false;
+    let lastConfirmedSettings: Record<string, unknown> = {};
 
     const sendSettings = () => {
       if (socket?.readyState === WebSocket.OPEN && settingsReady) {
-        socket.send(JSON.stringify({ type: 'config', ...useVoiceStore.getState().settings }));
+        const current = useVoiceStore.getState().settings as unknown as Record<string, unknown>;
+        const changed: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(current)) {
+          if (lastConfirmedSettings[key] !== value) changed[key] = value;
+        }
+        if (Object.keys(changed).length === 0) return;
+        socket.send(JSON.stringify({ type: 'config', ...changed }));
+        lastConfirmedSettings = { ...lastConfirmedSettings, ...changed };
       }
     };
 
@@ -145,8 +153,19 @@ export function useVoicePipeline() {
             case 'config':
               if (message.settings && typeof message.settings === 'object') {
                 store.updateSettings(message.settings);
+                lastConfirmedSettings = { ...lastConfirmedSettings, ...message.settings };
                 settingsReady = true;
-                sendSettings();
+              }
+              break;
+            case 'engine_switch':
+              store.setEngineSwitching(Boolean(message.switching));
+              if (message.ok && (message.mode === 'CLOUD' || message.mode === 'LOCAL' || message.mode === 'AUTO')) {
+                store.updateSettings({ engine_mode: message.mode });
+              } else if (!message.ok) {
+                if (message.mode === 'CLOUD' || message.mode === 'LOCAL' || message.mode === 'AUTO') {
+                  store.updateSettings({ engine_mode: message.mode });
+                }
+                store.setErrorNotice({ code: 'engine_mode_unavailable', message: message.message || 'Engine mode could not be changed.' });
               }
               break;
             case 'state':
@@ -172,8 +191,9 @@ export function useVoicePipeline() {
               break;
             case 'llm_status':
               store.setLLMStatus(message);
-              if (message.engine_mode === 'CLOUD' || message.engine_mode === 'LOCAL') {
+              if (message.engine_mode === 'CLOUD' || message.engine_mode === 'LOCAL' || message.engine_mode === 'AUTO') {
                 store.updateSettings({ engine_mode: message.engine_mode });
+                lastConfirmedSettings.engine_mode = message.engine_mode;
               }
               break;
             case 'system_metrics':

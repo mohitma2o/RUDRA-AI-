@@ -328,7 +328,7 @@ async def llm_sentences(
 ) -> None:
     """Generate a reply, split it into sentences, and end the queue with None."""
     try:
-        if llm_manager and llm_manager.mode == "CLOUD":
+        if llm_manager and llm_manager.mode in {"CLOUD", "AUTO"}:
             if not llm_manager.gemini_configured:
                 raise GeminiUnavailableError(
                     "A valid Gemini API key is not configured. Add one in Settings "
@@ -337,6 +337,7 @@ async def llm_sentences(
             try:
                 stop_event = threading.Event()
                 splitter = StreamSentenceSplitter()
+                cloud_chunk_received = False
                 stream_method = getattr(llm_manager, "stream_response", None)
                 if callable(stream_method):
                     async for chunk in stream_method(
@@ -344,6 +345,7 @@ async def llm_sentences(
                         SYSTEM,
                         stop_event=stop_event,
                     ):
+                        cloud_chunk_received = True
                         if timing is not None and started_at is not None:
                             first_token_ms = int((time.monotonic() - started_at) * 1000)
                             timing.setdefault("llm_first_token_ms", first_token_ms)
@@ -364,6 +366,8 @@ async def llm_sentences(
                         await sentence_queue.put(sentence)
                 for sentence in splitter.finish():
                     await sentence_queue.put(sentence)
+                if timing is not None:
+                    timing["engine_answered"] = "CLOUD"
             except asyncio.CancelledError:
                 if "stop_event" in locals():
                     stop_event.set()
@@ -372,6 +376,11 @@ async def llm_sentences(
                 if "splitter" in locals():
                     for sentence in splitter.finish():
                         await sentence_queue.put(sentence)
+                if llm_manager.mode == "AUTO" and not cloud_chunk_received:
+                    if timing is not None:
+                        timing["engine_answered"] = "LOCAL"
+                    await _ollama_sentences(history, model, sentence_queue, timing, started_at)
+                    return
                 raise
             except Exception as exc:
                 raise GeminiUnavailableError(
@@ -393,6 +402,8 @@ async def _ollama_sentences(
     started_at: Optional[float],
 ) -> None:
     """Stream Ollama, split into sentences, and push each into the queue."""
+    if timing is not None:
+        timing["engine_answered"] = "LOCAL"
     payload = {
         "model": model,
         "stream": True,

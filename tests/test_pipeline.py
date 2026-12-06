@@ -466,6 +466,47 @@ def test_gemini_reply_is_split_into_sentences():
     assert asyncio.run(run()) == ["Hello there.", "Sat Sri Akal!", None]
 
 
+def test_auto_mode_fails_over_only_before_first_gemini_chunk(monkeypatch):
+    class FakeLLMManager:
+        gemini_configured = True
+        mode = "AUTO"
+
+        async def stream_response(self, _history, _system_prompt, stop_event=None):
+            if False:
+                yield ""
+            raise pipeline.GeminiUnavailableError("Gemini unavailable")
+
+    ollama_calls = []
+
+    async def fake_ollama(history, model, queue, timing, started_at):
+        ollama_calls.append(True)
+        timing["engine_answered"] = "LOCAL"
+        await queue.put("Local answer.")
+
+    monkeypatch.setattr(pipeline, "_ollama_sentences", fake_ollama)
+
+    async def run():
+        queue = asyncio.Queue()
+        timing = {}
+        await pipeline.llm_sentences(
+            [{"role": "user", "content": "Hello"}],
+            "voice-model",
+            queue,
+            timing=timing,
+            started_at=__import__("time").monotonic(),
+            llm_manager=FakeLLMManager(),
+        )
+        items = []
+        while not queue.empty():
+            items.append(await queue.get())
+        return items, timing
+
+    items, timing = asyncio.run(run())
+    assert "Local answer." in items
+    assert timing["engine_answered"] == "LOCAL"
+    assert ollama_calls
+
+
 def test_gemini_failure_does_not_fall_back_to_ollama(monkeypatch):
     class FakeLLMManager:
         gemini_configured = True

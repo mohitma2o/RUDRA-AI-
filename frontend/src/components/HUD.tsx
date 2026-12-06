@@ -18,7 +18,7 @@ export const HUD: React.FC = () => {
     state, mode, backendStatus, backendMessage, backendConfigError,
     connectionDownSince, isConnected, errorNotice, setErrorNotice,
     setBackendConfigError, notesReady, setNotesReady,
-    isMicMuted, setMicMuted,
+    isMicMuted, setMicMuted, engineSwitching,
     llmStatus, settings, updateSettings,
   } = useVoiceStore();
   const { interrupt, sendTextQuery, sendConfirmResponse, retryConnection } = useVoicePipeline();
@@ -76,7 +76,7 @@ export const HUD: React.FC = () => {
           <div className="flex items-center rounded-lg border border-slate-700/70 p-0.5" role="group" aria-label="Assistant engine">
             <button
               onClick={() => updateSettings({ engine_mode: 'CLOUD' })}
-              disabled={!llmStatus?.gemini_configured}
+              disabled={engineSwitching || !llmStatus?.gemini_configured}
               className={`flex items-center gap-1 rounded-md px-2 py-1 text-[9px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                 settings.engine_mode === 'CLOUD'
                   ? 'bg-sky-400 text-slate-950 shadow-[0_0_10px_#00F0FF]'
@@ -90,6 +90,7 @@ export const HUD: React.FC = () => {
             </button>
             <button
               onClick={() => updateSettings({ engine_mode: 'LOCAL' })}
+              disabled={engineSwitching}
               className={`flex items-center gap-1 rounded-md px-2 py-1 text-[9px] font-semibold transition-colors ${
                 settings.engine_mode === 'LOCAL'
                   ? 'bg-sky-400 text-slate-950 shadow-[0_0_10px_#00F0FF]'
@@ -100,6 +101,20 @@ export const HUD: React.FC = () => {
             >
               <Monitor className="h-3 w-3" />
               Local
+            </button>
+            <button
+              onClick={() => updateSettings({ engine_mode: 'AUTO' })}
+              disabled={engineSwitching}
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[9px] font-semibold transition-colors ${
+                settings.engine_mode === 'AUTO'
+                  ? 'bg-sky-400 text-slate-950 shadow-[0_0_10px_#00F0FF]'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+              title="Try Gemini, then fall back to local Ollama"
+              aria-pressed={settings.engine_mode === 'AUTO'}
+            >
+              <Sparkles className="h-3 w-3" />
+              {engineSwitching ? 'Switching…' : 'Auto'}
             </button>
           </div>
           <button

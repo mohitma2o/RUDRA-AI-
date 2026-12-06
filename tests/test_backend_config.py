@@ -65,11 +65,13 @@ def test_rejected_cloud_mode_update_reports_error_and_restores_active_mode(monke
 
     asyncio.run(session.update_config({"engine_mode": "CLOUD"}))
 
-    assert messages == [{
-        "type": "error",
-        "code": "engine_mode_unavailable",
-        "message": "Gemini API key is missing.",
-    }]
+    assert messages[0]["type"] == "engine_switch"
+    assert messages[0]["switching"] is True
+    assert messages[1]["type"] == "engine_switch"
+    assert messages[1]["switching"] is False
+    assert messages[1]["ok"] is False
+    assert messages[1]["mode"] == "LOCAL"
+    assert "API key is missing" in messages[1]["message"]
     assert status_modes == ["LOCAL"]
     assert persisted == {}
 

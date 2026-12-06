@@ -174,6 +174,7 @@ def test_engine_mode_switch_requires_key_and_checks_local_ollama(monkeypatch):
             raise llm_manager.httpx.ConnectError("offline")
 
         monkeypatch.setattr(manager, "get_installed_models", ollama_unavailable)
+        monkeypatch.setattr(manager, "_try_start_ollama", lambda: False)
         success, message = await manager.switch_mode("LOCAL")
         assert not success
         assert "within 3 seconds" in message
@@ -197,6 +198,44 @@ def test_engine_mode_switch_requires_key_and_checks_local_ollama(monkeypatch):
     asyncio.run(run())
 
 
+def test_engine_switch_matrix_key_and_ollama(monkeypatch):
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="",
+        mode="CLOUD",
+    )
+
+    async def probe_up():
+        return True
+
+    async def probe_down():
+        return False
+
+    async def run():
+        manager._probe_ollama_for_switch = probe_down
+        success, _ = await manager.switch_mode("AUTO")
+        assert success is False
+        assert manager.mode == "CLOUD"
+
+        manager._probe_ollama_for_switch = probe_up
+        success, _ = await manager.switch_mode("AUTO")
+        assert success is True
+        assert manager.mode == "AUTO"
+
+        manager.set_api_key("test-key")
+        success, _ = await manager.switch_mode("CLOUD")
+        assert success is True
+        assert manager.mode == "CLOUD"
+
+        monkeypatch.setattr(manager, "get_installed_models", probe_down)
+        success, message = await manager.switch_mode("LOCAL")
+        assert success is False
+        assert "Ollama" in message
+        assert manager.mode == "CLOUD"
+
+    asyncio.run(run())
+
+
 def test_local_mode_heartbeat_stops_after_three_seconds(monkeypatch):
     manager = llm_manager.LLMManager("http://ollama:11434")
 
@@ -204,6 +243,7 @@ def test_local_mode_heartbeat_stops_after_three_seconds(monkeypatch):
         await asyncio.sleep(10)
 
     monkeypatch.setattr(manager, "get_installed_models", stalled_ollama)
+    monkeypatch.setattr(manager, "_try_start_ollama", lambda: False)
     started = time.monotonic()
     success, message = asyncio.run(manager.switch_mode("LOCAL"))
     elapsed = time.monotonic() - started
