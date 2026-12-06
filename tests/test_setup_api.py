@@ -5,6 +5,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from backend.app import main as backend_main
 from backend.app.main import _API_TOKEN, app
+from backend.app.llm_manager import GeminiValidationResult
 
 
 def test_setup_status_requires_local_api_token():
@@ -55,7 +56,12 @@ def test_gemini_key_endpoint_requires_auth_and_saves_without_returning_key(monke
 
     assert missing_auth.status_code == 401
     assert response.status_code == 200
-    assert response.json() == {"configured": True}
+    assert response.json() == {
+        "configured": True,
+        "model": backend_main._llm_manager.gemini_model,
+        "warning": None,
+        "warning_kind": None,
+    }
     assert "test-gemini-key" not in response.text
     assert saved_config == {"gemini_api_key": "test-gemini-key"}
     assert configured_keys == ["test-gemini-key"]
@@ -76,13 +82,19 @@ def test_gemini_key_endpoint_rejects_short_keys():
 
 
 def test_gemini_key_endpoint_rejects_api_rejected_key(monkeypatch):
+    saved_config = {}
+    monkeypatch.setattr(
+        backend_main,
+        "save_user_config",
+        lambda updates: saved_config.update(updates),
+    )
     monkeypatch.setattr(
         backend_main._llm_manager,
         "validate_api_key",
         lambda _key: (_ for _ in ()).throw(
-            backend_main.GeminiUnavailableError(
-                "The Gemini API key is invalid or Google rejected the request "
-                "for this account."
+            backend_main.GeminiProviderError(
+                "invalid_key",
+                "Google rejected this API key.",
             )
         ),
     )
@@ -95,7 +107,166 @@ def test_gemini_key_endpoint_rejects_api_rejected_key(monkeypatch):
         json={"api_key": "invalid-but-valid-length-key"},
     )
     assert response.status_code == 401
-    assert "invalid" in response.json()["detail"].lower()
+    assert "rejected" in response.json()["detail"].lower()
+    assert saved_config == {}
+
+
+def test_gemini_key_endpoint_saves_quota_warning_without_echoing_key(monkeypatch):
+    secret = "valid-gemini-api-secret"
+    saved_config = {}
+    configured_keys = []
+    monkeypatch.setattr(
+        backend_main,
+        "save_user_config",
+        lambda updates: saved_config.update(updates),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "set_api_key",
+        lambda key: configured_keys.append(key),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: GeminiValidationResult(
+            accepted=True,
+            model=None,
+            kind="quota",
+            message="Key accepted, but Google reports no quota right now.",
+        ),
+    )
+
+    client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {_API_TOKEN}"},
+    )
+    response = client.post(
+        "/api/settings/gemini-key",
+        json={"api_key": secret},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["configured"] is True
+    assert response.json()["warning_kind"] == "quota"
+    assert "quota" in response.json()["warning"].lower()
+    assert secret not in response.text
+    assert saved_config == {"gemini_api_key": secret}
+    assert configured_keys == [secret]
+
+
+def test_gemini_key_endpoint_persists_selected_fallback_model(monkeypatch):
+    saved_config = {}
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "gemini_model",
+        backend_main._llm_manager.gemini_model,
+    )
+    monkeypatch.setattr(
+        backend_main,
+        "save_user_config",
+        lambda updates: saved_config.update(updates),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "set_api_key",
+        lambda _key: None,
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: GeminiValidationResult(
+            accepted=True,
+            model="gemini-3.0-flash",
+        ),
+    )
+    client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {_API_TOKEN}"},
+    )
+
+    response = client.post(
+        "/api/settings/gemini-key",
+        json={"api_key": "valid-gemini-api-secret"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "gemini-3.0-flash"
+    assert saved_config == {
+        "gemini_api_key": "valid-gemini-api-secret",
+        "gemini_model": "gemini-3.0-flash",
+    }
+    assert backend_main._llm_manager.gemini_model == "gemini-3.0-flash"
+
+
+def test_gemini_key_endpoint_network_failure_is_not_saved(monkeypatch):
+    saved_config = {}
+    monkeypatch.setattr(
+        backend_main,
+        "save_user_config",
+        lambda updates: saved_config.update(updates),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: (_ for _ in ()).throw(
+            backend_main.GeminiProviderError("network", "Could not reach Google.")
+        ),
+    )
+    client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {_API_TOKEN}"},
+    )
+
+    response = client.post(
+        "/api/settings/gemini-key",
+        json={"api_key": "valid-gemini-api-secret"},
+    )
+
+    assert response.status_code == 503
+    assert "network" in response.json()["detail"].lower() or "reach google" in response.json()["detail"].lower()
+    assert saved_config == {}
+
+
+def test_gemini_key_endpoint_saves_accepted_key_with_network_warning(monkeypatch):
+    secret = "valid-gemini-api-secret"
+    saved_config = {}
+    configured_keys = []
+    monkeypatch.setattr(
+        backend_main,
+        "save_user_config",
+        lambda updates: saved_config.update(updates),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "set_api_key",
+        lambda key: configured_keys.append(key),
+    )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: GeminiValidationResult(
+            accepted=True,
+            model=None,
+            kind="network",
+            message="Could not reach Google during the generation probe.",
+        ),
+    )
+    client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {_API_TOKEN}"},
+    )
+
+    response = client.post(
+        "/api/settings/gemini-key",
+        json={"api_key": secret},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["configured"] is True
+    assert response.json()["warning_kind"] == "network"
+    assert secret not in response.text
+    assert saved_config == {"gemini_api_key": secret}
+    assert configured_keys == [secret]
 
 
 @pytest.mark.parametrize(
@@ -149,7 +320,15 @@ def test_authenticated_websocket_sends_startup_greeting_to_hud(monkeypatch):
     monkeypatch.setattr(
         backend_main,
         "_llm_manager",
-        type("CloudManager", (), {"mode": "CLOUD", "gemini_configured": True})(),
+        type(
+            "CloudManager",
+            (),
+            {
+                "mode": "CLOUD",
+                "gemini_configured": True,
+                "gemini_model": "gemini-2.5-flash",
+            },
+        )(),
     )
 
     with TestClient(app).websocket_connect(

@@ -13,6 +13,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
   const [geminiSaved, setGeminiSaved] = useState(false);
   const [geminiSaving, setGeminiSaving] = useState(false);
   const [geminiError, setGeminiError] = useState('');
+  const [geminiNotice, setGeminiNotice] = useState('');
 
   if (!isOpen) return null;
   const installedModels = llmStatus?.models_installed ?? [];
@@ -33,6 +34,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
     setGeminiSaving(true);
     setGeminiError('');
+    setGeminiNotice('');
     try {
       const config = await window.electronAPI?.getBackendConfig();
       if (!config?.httpBase || !config.token) {
@@ -46,12 +48,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
         },
         body: JSON.stringify({ api_key: apiKey }),
       });
-      const result = await response.json() as { detail?: string; configured?: boolean };
-      if (!response.ok || !result.configured) {
+      const result = await response.json() as {
+        detail?: string;
+        configured?: boolean;
+        model?: string;
+        warning?: string | null;
+      };
+      if (!result.configured) {
         throw new Error(result.detail || `Could not save Gemini API key (HTTP ${response.status}).`);
       }
       setGeminiSaved(true);
       setGeminiKey('');
+      setGeminiNotice(result.warning || `Gemini API key accepted${result.model ? `; using ${result.model}` : ''}.`);
       const currentStatus = useVoiceStore.getState().llmStatus;
       setLLMStatus({
         reachable: currentStatus?.reachable ?? false,
@@ -59,6 +67,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
         installed: currentStatus?.installed ?? false,
         ...currentStatus,
         gemini_configured: true,
+        gemini_model: result.model ?? currentStatus?.gemini_model,
       });
     } catch (error) {
       setGeminiError(error instanceof Error ? error.message : String(error));
@@ -136,7 +145,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
           </label>
           {geminiConfigured ? (
             <p className="text-[10px] text-emerald-300" role="status">
-              Gemini 2.5 Flash is configured. Replace the key below if Google reports that it is invalid.
+              Gemini {llmStatus?.gemini_model || 'Cloud'} is configured. Replace the key below if needed.
             </p>
           ) : typeof llmStatus?.gemini_configured !== 'boolean' ? (
             <p className="text-[10px] text-slate-400" role="status">
@@ -169,6 +178,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
               </button>
             </form>
           )}
+          {geminiNotice && <p className="text-[10px] text-amber-200" role="status">{geminiNotice}</p>}
           {geminiError && <p className="text-[10px] text-rose-300" role="alert">{geminiError}</p>}
         </div>
 

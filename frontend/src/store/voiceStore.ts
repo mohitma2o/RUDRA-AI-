@@ -16,6 +16,7 @@ export interface LLMStatus {
   model: string;
   installed: boolean;
   gemini_configured?: boolean;
+  gemini_model?: string;
   engine_mode?: 'CLOUD' | 'LOCAL' | 'AUTO';
   warming?: boolean;
   error?: string | null;

@@ -11,13 +11,20 @@ export const Metrics: React.FC = () => {
     : backendStatus === 'failed'
       ? 'bg-rose-500'
       : 'bg-amber-400';
-  const llmColor = !llmStatus
-    ? 'bg-amber-400'
-    : !llmStatus.reachable
-      ? 'bg-rose-500'
-      : llmStatus.installed
+  const cloudSelected = settings.engine_mode === 'CLOUD';
+  const llmColor = cloudSelected
+    ? !llmStatus
+      ? 'bg-amber-400'
+      : llmStatus.gemini_configured
         ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
-        : 'bg-amber-400';
+        : 'bg-rose-500'
+    : !llmStatus
+      ? 'bg-amber-400'
+      : !llmStatus.reachable
+        ? 'bg-rose-500'
+        : llmStatus.installed
+          ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+          : 'bg-amber-400';
   const voiceColor = !voiceStatus
     ? 'bg-amber-400'
     : !voiceStatus.sttReady
@@ -25,8 +32,14 @@ export const Metrics: React.FC = () => {
       : voiceStatus.ttsOnline
         ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
         : 'bg-amber-400';
-  const llmReason = !llmStatus
-    ? 'Waiting for Ollama status.'
+  const llmReason = cloudSelected
+    ? !llmStatus
+      ? 'Waiting for Gemini status.'
+      : llmStatus.gemini_configured
+        ? `${llmStatus.gemini_model || 'Gemini Cloud'} is configured.`
+        : 'Add a Gemini API key in Settings.'
+    : !llmStatus
+      ? 'Waiting for Ollama status.'
     : !llmStatus.reachable
       ? llmStatus.error || 'Ollama is not running.'
       : !llmStatus.installed
@@ -50,7 +63,7 @@ export const Metrics: React.FC = () => {
           </div>
           <div className="telemetry-status" title={llmReason}>
             <span className={`h-1.5 w-1.5 rounded-full ${llmColor}`} />
-            <span>OLLAMA</span>
+            <span>LLM</span>
           </div>
           <div className="telemetry-status" title={voiceReason}>
             <span className={`h-1.5 w-1.5 rounded-full ${voiceColor}`} />
@@ -60,10 +73,16 @@ export const Metrics: React.FC = () => {
 
         <div className="telemetry-model" title={llmReason}>
           <Cpu className="h-3 w-3 text-cyan-300" />
-          <span>{llmStatus?.model || settings.llm_model}</span>
-          {llmStatus?.installed
-            ? <Check className="h-2.5 w-2.5 text-emerald-400" aria-label="Model installed" />
-            : llmStatus?.reachable
+          <span>
+            {cloudSelected
+              ? llmStatus?.gemini_configured
+                ? llmStatus.gemini_model || 'Gemini Cloud'
+                : 'Gemini not configured'
+              : llmStatus?.model || settings.llm_model}
+          </span>
+          {(cloudSelected ? llmStatus?.gemini_configured : llmStatus?.installed)
+            ? <Check className="h-2.5 w-2.5 text-emerald-400" aria-label="Model configured" />
+            : !cloudSelected && llmStatus?.reachable
               ? <TriangleAlert className="h-2.5 w-2.5 text-amber-400" aria-label="Model missing" />
               : null}
         </div>

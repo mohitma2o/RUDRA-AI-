@@ -199,7 +199,30 @@ def script_lang(text: str, default: str = "en") -> str:
     return default
 
 
-def _cloud_error_reply(language: str) -> str:
+def _cloud_error_reply(language: str, kind: str | None = None) -> str:
+    messages = {
+        "invalid_key": (
+            "Google rejected the Gemini API key. Replace or check it in Settings."
+        ),
+        "restricted_key": (
+            "Gemini key access is restricted for this Google project. Check the key "
+            "restrictions or project permissions."
+        ),
+        "quota": (
+            "Google reports no Gemini quota right now. Check billing or quota limits."
+        ),
+        "model_unavailable": (
+            "No tested Gemini model is available to this Google project."
+        ),
+        "network": (
+            "Could not reach Google Gemini. Check your internet connection or switch "
+            "to Local mode."
+        ),
+        "bad_request": "Google rejected the Gemini request settings.",
+        "server": "Google Gemini is temporarily unavailable.",
+    }
+    if kind in messages:
+        return messages[kind]
     if language.startswith("hi"):
         return "Gemini Cloud उपलब्ध नहीं है। API key या internet जाँचें, या Local mode पर जाएँ।"
     if language.startswith("pa"):
@@ -587,7 +610,7 @@ async def run_turn(
             await send_json({"type": "timing", **timing})
 
     except GeminiUnavailableError as exc:
-        fallback = _cloud_error_reply(user_lang)
+        fallback = _cloud_error_reply(user_lang, getattr(exc, "kind", None))
         async with _lock:
             await send_json({
                 "type": "error",

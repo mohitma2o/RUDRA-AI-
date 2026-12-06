@@ -1,5 +1,26 @@
 # Agent Work Progress
 
+## KEYFIX — Gemini key classification and model selection
+
+- Split key-only `models.list()` access from generation probing. Invalid and
+  restricted keys are classified separately; quota/model warnings do not
+  discard a key accepted by the list call. Network/server failures before key
+  acceptance return 503/502 without saving the submitted key.
+- Added safe classification for invalid key, restricted key, quota, unavailable
+  model, network, bad request, and server failures. Logs include only kind,
+  code, and status; the Settings response never returns the submitted key.
+- Selects an offered text-generation model in configured/default/newest-flash/
+  flash-lite order, probes at most three candidates, and persists the working
+  model. Thinking configuration retries once without `thinking_budget` when a
+  model rejects it, then remembers that model's compatibility for streaming.
+- Settings and voice error messages now surface classified warnings. README
+  documents key validation, model selection, and accepted-key quota/model
+  warnings.
+- Verified `python -m pytest tests -q` (185 passed, 1 skipped, 16 subtests) and
+  `npm run build` (frontend and Electron TypeScript builds passed).
+- **Not verified:** live Gemini validation with a valid real API key, real
+  microphone/physical audio behavior, and a packaged Windows build.
+
 ## FINAL-F2/F3/F4/F5/F6 — Demo readiness pass
 
 - At VAD end the renderer now sets `thinking` immediately and the server sends

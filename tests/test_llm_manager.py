@@ -115,6 +115,40 @@ def test_gemini_stream_config_disables_thinking_and_yields_chunks():
     assert thinking.include_thoughts is False
 
 
+def test_gemini_stream_retries_without_unsupported_thinking_config():
+    configs = []
+
+    class FakeAPIError(Exception):
+        code = 400
+        status = "INVALID_ARGUMENT"
+        message = "thinking_budget is not supported"
+
+    class FakeModels:
+        def generate_content_stream(self, **kwargs):
+            configs.append(kwargs["config"])
+            if len(configs) == 1:
+                raise FakeAPIError()
+            return iter([SimpleNamespace(text="Hello.")])
+
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="test-key",
+    )
+    manager._gemini_client = SimpleNamespace(models=FakeModels())
+
+    async def collect():
+        return [chunk async for chunk in manager.stream_response(
+            [{"role": "user", "content": "Hello"}],
+            "Be brief.",
+        )]
+
+    assert asyncio.run(collect()) == ["Hello."]
+    assert len(configs) == 2
+    assert configs[0].thinking_config.thinking_budget == 0
+    assert configs[1].thinking_config is None
+    assert manager._thinking_config_supported["gemini-2.5-flash"] is False
+
+
 def test_gemini_manager_answers_creator_query_without_network_or_api_key():
     manager = llm_manager.LLMManager("http://ollama:11434")
     response = asyncio.run(
@@ -159,6 +193,169 @@ def test_gemini_api_key_validation_precedes_cloud_initialization():
         assert "6 to 512" in str(error)
     else:
         raise AssertionError("Short Gemini API keys must be rejected.")
+
+
+def test_gemini_validation_reports_quota_as_warning_and_selects_fallback(monkeypatch):
+    calls = []
+
+    class FakeAPIError(Exception):
+        def __init__(self, code, status, message):
+            super().__init__(message)
+            self.code = code
+            self.status = status
+            self.message = message
+
+    class FakeModels:
+        def list(self):
+            return [
+                SimpleNamespace(name="models/gemini-2.5-flash", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.0-flash", supported_actions=["generateContent"]),
+            ]
+
+        def generate_content(self, **kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "gemini-2.5-flash":
+                raise FakeAPIError(404, "NOT_FOUND", "Model not found")
+            return SimpleNamespace(text="OK")
+
+    class FakeClient:
+        def __init__(self, api_key):
+            assert api_key == "valid-test-key"
+            self.models = FakeModels()
+
+    import google
+    import google.genai
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    manager = llm_manager.LLMManager("http://ollama:11434")
+    manager.gemini_model = "gemini-2.5-flash"
+    result = manager.validate_api_key("valid-test-key")
+
+    assert result.accepted is True
+    assert result.kind is None
+    assert result.model == "gemini-3.0-flash"
+    assert calls == ["gemini-2.5-flash", "gemini-3.0-flash"]
+
+
+def test_gemini_validation_quota_is_accepted_with_warning(monkeypatch):
+    class FakeAPIError(Exception):
+        code = 429
+        status = "RESOURCE_EXHAUSTED"
+        message = "Quota exceeded"
+
+    class FakeModels:
+        def list(self):
+            return [SimpleNamespace(
+                name="models/gemini-2.5-flash",
+                supported_actions=["generateContent"],
+            )]
+
+        def generate_content(self, **_kwargs):
+            raise FakeAPIError()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    import google.genai
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    manager = llm_manager.LLMManager("http://ollama:11434")
+    result = manager.validate_api_key("valid-test-key")
+
+    assert result.accepted is True
+    assert result.kind == "quota"
+    assert "quota" in result.message.lower()
+
+
+def test_gemini_validation_network_failure_is_not_invalid_key(monkeypatch):
+    class FakeModels:
+        def list(self):
+            raise TimeoutError("network timeout")
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    import google.genai
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    manager = llm_manager.LLMManager("http://ollama:11434")
+    try:
+        manager.validate_api_key("valid-test-key")
+    except llm_manager.GeminiProviderError as exc:
+        assert exc.kind == "network"
+        assert "network" in str(exc).lower() or "internet" in str(exc).lower()
+    else:
+        raise AssertionError("A network failure must not be reported as accepted.")
+
+
+def test_gemini_validation_invalid_key_never_echoes_key(monkeypatch, caplog):
+    secret = "valid-test-key"
+
+    class FakeAPIError(Exception):
+        code = 400
+        status = "INVALID_ARGUMENT"
+        message = "API key not valid"
+
+    class FakeModels:
+        def list(self):
+            raise FakeAPIError()
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    import google.genai
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    manager = llm_manager.LLMManager("http://ollama:11434")
+    try:
+        manager.validate_api_key(secret)
+    except llm_manager.GeminiProviderError as exc:
+        assert exc.kind == "invalid_key"
+        assert secret not in str(exc)
+        assert secret not in caplog.text
+    else:
+        raise AssertionError("Invalid API key must be rejected.")
+
+
+def test_gemini_validation_retries_thinking_config_once(monkeypatch):
+    configs = []
+
+    class FakeAPIError(Exception):
+        code = 400
+        status = "INVALID_ARGUMENT"
+        message = "thinking_budget is not supported"
+
+    class FakeModels:
+        def list(self):
+            return [SimpleNamespace(
+                name="models/gemini-2.5-flash",
+                supported_actions=["generateContent"],
+            )]
+
+        def generate_content(self, **kwargs):
+            configs.append(kwargs["config"])
+            if len(configs) == 1:
+                raise FakeAPIError()
+            return SimpleNamespace(text="OK")
+
+    class FakeClient:
+        def __init__(self, api_key):
+            self.models = FakeModels()
+
+    import google.genai
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    manager = llm_manager.LLMManager("http://ollama:11434")
+    result = manager.validate_api_key("valid-test-key")
+
+    assert result.accepted is True
+    assert len(configs) == 2
+    assert configs[0].thinking_config.thinking_budget == 0
+    assert configs[1].thinking_config is None
+    assert manager._thinking_config_supported["gemini-2.5-flash"] is False
 
 
 def test_engine_mode_switch_requires_key_and_checks_local_ollama(monkeypatch):
@@ -351,6 +548,47 @@ def test_gemini_stream_failure_before_first_chunk_increments_breaker():
     else:
         raise AssertionError("Failed Gemini streams must raise.")
 
+    assert manager._cloud_failure_count == 1
+
+
+def test_gemini_stream_midstream_quota_preserves_partial_text_and_classification():
+    class FakeAPIError(Exception):
+        code = 429
+        status = "RESOURCE_EXHAUSTED"
+        message = "Quota exceeded"
+
+    class FailedStream:
+        def __iter__(self):
+            yield SimpleNamespace(text="Partial answer.")
+            raise FakeAPIError()
+
+        def close(self):
+            return None
+
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="test-key",
+    )
+    manager._gemini_client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content_stream=lambda **_kwargs: FailedStream()
+        )
+    )
+
+    async def collect():
+        output = []
+        try:
+            async for chunk in manager.stream_response(
+                [{"role": "user", "content": "Hello"}],
+                "Be brief.",
+            ):
+                output.append(chunk)
+        except llm_manager.GeminiProviderError as exc:
+            assert exc.kind == "quota"
+            return output
+        raise AssertionError("A mid-stream quota error must surface.")
+
+    assert asyncio.run(collect()) == ["Partial answer."]
     assert manager._cloud_failure_count == 1
 
 

@@ -19,7 +19,7 @@
 
 ## 🌟 Overview
 
-**Rudra** is a Windows desktop companion built with an **Electron + React 18 HUD** and a local **FastAPI** backend. Speech recognition uses local **faster-whisper** models. New installs default to **Gemini 2.5 Flash** Cloud mode to avoid warming a local LLM at launch; the saved engine choice is respected on later launches. Select either Gemini Cloud or a separately installed local **Ollama** runtime. Cloud failures are surfaced without silently switching providers; three consecutive Gemini failures open a 30-second circuit breaker. Switching to Local checks Ollama within three seconds and leaves the current mode unchanged if it is unavailable. Speech synthesis prefers Microsoft's online Edge TTS service and falls back to local **Kokoro-82M** for English and Hindi, then Windows/system voices (including Punjabi where installed). Edge TTS is online, so Rudra is not fully offline.
+**Rudra** is a Windows desktop companion built with an **Electron + React 18 HUD** and a local **FastAPI** backend. Speech recognition uses local **faster-whisper** models. New installs default to Gemini Cloud mode to avoid warming a local LLM at launch; Rudra selects an available Gemini text model when a key is added, and respects the saved engine choice on later launches. Select either Gemini Cloud or a separately installed local **Ollama** runtime. Cloud failures are classified and surfaced without silently switching providers; three consecutive Gemini failures open a 30-second circuit breaker. Switching to Local checks Ollama within three seconds and leaves the current mode unchanged if it is unavailable. Speech synthesis prefers Microsoft's online Edge TTS service and falls back to local **Kokoro-82M** for English and Hindi, then Windows/system voices (including Punjabi where installed). Edge TTS is online, so Rudra is not fully offline.
 
 Say **"Rudra"** (or press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd>) to activate. Rudra captures audio with browser Web Audio echo cancellation, transcribes locally, executes desktop tasks, or streams responses with multilingual text-to-speech.
 
@@ -120,12 +120,14 @@ fast-path, and typed turns.
   before either the cloud or local language model is called.
 - **☁️ Optional Gemini replies:** Configure a key in Settings or provide
   `GEMINI_API_KEY` in the repository-root `.env` file. New installs start in
-  Gemini Cloud mode; a previously saved engine choice is retained. Gemini is
-  used for assistant replies only when Cloud mode is selected; Cloud errors are shown
-  and spoken without silently switching to Ollama. After three consecutive
-  Gemini failures, requests pause for 30 seconds before a retry. Switch modes
-  from the HUD header or by saying “switch to cloud mode” / “switch to local
-  mode.”
+  Gemini Cloud mode; a previously saved engine choice is retained. Settings
+  checks key access and selects an available text model. Quota or model-access
+  warnings do not discard a key accepted by Google's model-list endpoint.
+  Gemini is used for assistant replies only when Cloud mode is selected; specific
+  Cloud errors are shown and spoken without silently switching to Ollama. After
+  three consecutive Gemini failures, requests pause for 30 seconds before a
+  retry. Switch modes from the HUD header or by saying “switch to cloud mode” /
+  “switch to local mode.”
 - **🗣️ Speech interruption:** Speak while Rudra is talking to stop playback
   and submit your interruption; the renderer's existing VAD handles barge-in
   without opening a second microphone listener.
@@ -188,7 +190,7 @@ style.
 | **Folders / Apps** | *"Open my Documents folder"*, *"Open app Notepad"*, *"Close app Notepad"* | `open_folder`, `open_application`; closing requires confirmation |
 | **Power (Safety Gate)**| *"Shutdown computer"*, *"Restart the PC"*, *"Sleep computer"* | Requires Approval (`Tier.CONFIRM`) |
 | **Power Abort** | *"Cancel shutdown"*, *"Abort restart"* | `cancel_shutdown` |
-| **LLM Engine** | *"Switch to cloud mode"*, *"Switch to local mode"* | Gemini 2.5 Flash / local Ollama |
+| **LLM Engine** | *"Switch to cloud mode"*, *"Switch to local mode"* | Gemini Cloud / local Ollama |
 
 ---
 

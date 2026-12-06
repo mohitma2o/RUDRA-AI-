@@ -24,7 +24,7 @@ import httpx
 import uvicorn
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -48,7 +48,12 @@ from app.voice.pipeline import (
 from app.voice.wake import find_wake, strip_wake
 from rudra.identity import check_creator_query, creator_response_language
 from app.documents import router as documents_router, shutdown_document_jobs
-from app.llm_manager import GeminiUnavailableError, LLMManager
+from app.llm_manager import (
+    GeminiProviderError,
+    GeminiUnavailableError,
+    GeminiValidationResult,
+    LLMManager,
+)
 from app.ollama import OLLAMA_BASE_URL
 from app.tools import hardware as _hardware_tools  # noqa: F401
 from app.tools import browser as _browser_tools    # noqa: F401
@@ -63,6 +68,7 @@ _llm_manager = LLMManager(
     OLLAMA_BASE_URL,
     api_key=os.getenv("GEMINI_API_KEY") or _initial_config.get("gemini_api_key"),
     mode=_initial_config.get("llm_engine_mode", "CLOUD"),
+    gemini_model=_initial_config.get("gemini_model", "gemini-2.5-flash"),
 )
 _startup_greeting_sent = False
 
@@ -262,6 +268,7 @@ async def ollama_health() -> dict:
         "models_installed": [],
         "hardware_profile": _llm_manager.hardware_profile(),
         "gemini_configured": _llm_manager.gemini_configured,
+        "gemini_model": _llm_manager.gemini_model,
         "engine_mode": _llm_manager.mode,
         "error": None,
     }
@@ -305,6 +312,7 @@ async def setup_status(_: None = Depends(_require_api_token)):
         "stt_ready": bool(getattr(stt_module, "_model", None)) or bundled_stt.is_dir(),
         "tts_online": tts_online,
         "gemini_configured": _llm_manager.gemini_configured,
+        "gemini_model": _llm_manager.gemini_model,
         "engine_mode": _llm_manager.mode,
         "error": health["error"],
     }
@@ -328,13 +336,54 @@ async def save_gemini_api_key(
             ),
         )
     try:
-        await asyncio.to_thread(_llm_manager.validate_api_key, api_key)
+        validation = await asyncio.to_thread(_llm_manager.validate_api_key, api_key)
+    except GeminiProviderError as exc:
+        status_code = {
+            "invalid_key": 401,
+            "restricted_key": 401,
+            "network": 503,
+            "server": 502,
+            "bad_request": 400,
+            "quota": 200,
+            "model_unavailable": 200,
+        }.get(exc.kind, 502)
+        if status_code == 200:
+            validation = GeminiValidationResult(
+                accepted=True,
+                model=None,
+                kind=exc.kind,
+                message=str(exc),
+            )
+        else:
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except GeminiUnavailableError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    save_user_config({"gemini_api_key": api_key})
+    if not getattr(validation, "accepted", True):
+        raise HTTPException(status_code=401, detail="Google rejected this Gemini API key.")
+    updates = {"gemini_api_key": api_key}
+    if getattr(validation, "model", None):
+        updates["gemini_model"] = validation.model
+    save_user_config(updates)
+    if getattr(validation, "model", None):
+        _llm_manager.gemini_model = validation.model
     _llm_manager.set_api_key(api_key)
-    return {"configured": True}
+    result = {
+        "configured": True,
+        "model": getattr(validation, "model", None) or _llm_manager.gemini_model,
+        "warning": getattr(validation, "message", None),
+        "warning_kind": getattr(validation, "kind", None),
+    }
+    warning_status = {
+        "invalid_key": 401,
+        "restricted_key": 401,
+        "network": 503,
+        "server": 502,
+        "bad_request": 400,
+    }.get(getattr(validation, "kind", None), 200)
+    if warning_status != 200:
+        return JSONResponse(status_code=warning_status, content=result)
+    return result
 
 
 class SetupModelRequest(BaseModel):
@@ -743,6 +792,7 @@ class Session:
             "models_installed": health.get("models_installed", []),
             "hardware_profile": health.get("hardware_profile"),
             "gemini_configured": _llm_manager.gemini_configured,
+            "gemini_model": _llm_manager.gemini_model,
             "engine_mode": _llm_manager.mode,
         })
 

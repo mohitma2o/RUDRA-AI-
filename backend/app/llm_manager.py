@@ -2,11 +2,13 @@
 
 import asyncio
 import base64
+import logging
 import os
 import threading
 import time
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -19,10 +21,196 @@ GEMINI_API_KEY_MIN_LENGTH = 6
 GEMINI_API_KEY_MAX_LENGTH = 512
 GEMINI_FAILURE_THRESHOLD = 3
 GEMINI_CIRCUIT_RESET_SECONDS = 30
+GEMINI_VALIDATION_OUTPUT_TOKENS = 2
+GEMINI_VALIDATION_MODEL_LIMIT = 3
+logger = logging.getLogger(__name__)
 
 
 class GeminiUnavailableError(RuntimeError):
     """Raised when the selected Gemini provider cannot serve a request."""
+
+
+class GeminiProviderError(GeminiUnavailableError):
+    """A safely classified Gemini failure."""
+
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        code: int | str | None = None,
+        status: str | None = None,
+    ):
+        super().__init__(message)
+        self.kind = kind
+        self.code = code
+        self.status = status
+
+
+@dataclass(frozen=True)
+class GeminiValidationResult:
+    accepted: bool
+    model: str | None
+    kind: str | None = None
+    message: str | None = None
+
+
+GEMINI_ERROR_MESSAGES = {
+    "invalid_key": (
+        "Google rejected this API key. Check that it is correct and enabled "
+        "for the Gemini API."
+    ),
+    "restricted_key": (
+        "Google rejected this key because its API restrictions or project "
+        "permissions do not allow this request."
+    ),
+    "quota": (
+        "Key accepted, but Google reports no quota right now. Check billing "
+        "or quota limits."
+    ),
+    "model_unavailable": (
+        "Key accepted, but no tested Gemini model is available to this project."
+    ),
+    "network": (
+        "Could not reach Google to validate this key. Check your internet "
+        "connection, VPN, proxy, or firewall."
+    ),
+    "bad_request": "Google rejected the Gemini request settings.",
+    "server": "Google Gemini is temporarily unavailable.",
+}
+
+
+def classify_gemini_error(exc: Exception) -> tuple[str, int | str | None, str | None]:
+    """Classify provider failures without exposing provider response text."""
+    code = getattr(exc, "code", None)
+    status_value = getattr(exc, "status", None)
+    status = str(status_value) if status_value is not None else None
+    detail = str(getattr(exc, "message", "") or exc).casefold()
+    status_text = (status or "").casefold()
+    try:
+        numeric_code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        numeric_code = None
+    try:
+        numeric_status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        numeric_status = None
+    network_markers = (
+        "timed out",
+        "timeout",
+        "dns",
+        "name resolution",
+        "connection",
+        "network",
+        "proxy",
+        "ssl",
+        "certificate",
+        "unreachable",
+    )
+    is_network_error = (
+        isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.RequestError))
+        or any(marker in type(exc).__name__.casefold() for marker in network_markers)
+        or any(marker in detail for marker in network_markers)
+    )
+
+    if "api_key_invalid" in detail or "api key not valid" in detail or "invalid api key" in detail:
+        kind = "invalid_key"
+    elif numeric_code == 401 or "unauthenticated" in status_text:
+        kind = "invalid_key"
+    elif numeric_code == 403 or "permission_denied" in status_text or "restricted" in detail:
+        kind = "restricted_key"
+    elif (
+        numeric_code == 429
+        or numeric_status == 429
+        or "resource_exhausted" in status_text
+        or "quota" in detail
+        or "rate limit" in detail
+    ):
+        kind = "quota"
+    elif (
+        numeric_code == 404
+        or numeric_status == 404
+        or "not_found" in status_text
+        or "model not found" in detail
+    ):
+        kind = "model_unavailable"
+    elif numeric_code == 400 or "invalid_argument" in status_text:
+        kind = "bad_request"
+    elif is_network_error:
+        kind = "network"
+    elif (
+        numeric_code is not None and numeric_code >= 500
+        or numeric_status is not None and numeric_status >= 500
+        or "internal" in status_text
+        or "unavailable" in status_text
+    ):
+        kind = "server"
+    else:
+        kind = "server"
+    return kind, code, status
+
+
+def _gemini_provider_error(exc: Exception) -> GeminiProviderError:
+    if isinstance(exc, GeminiProviderError):
+        return exc
+    kind, code, status = classify_gemini_error(exc)
+    return GeminiProviderError(kind, GEMINI_ERROR_MESSAGES[kind], code, status)
+
+
+def _is_thinking_config_error(exc: Exception) -> bool:
+    kind, _, _ = classify_gemini_error(exc)
+    detail = str(getattr(exc, "message", "") or exc).casefold()
+    return kind == "bad_request" and "think" in detail
+
+
+def _model_name(model: object) -> str | None:
+    name = getattr(model, "name", None)
+    if not isinstance(name, str) or not name:
+        return None
+    return name.removeprefix("models/")
+
+
+def _model_sort_key(model: str) -> tuple[tuple[int, ...], str]:
+    version = model.casefold().split("gemini-", 1)[-1].split("-flash", 1)[0]
+    parts = tuple(int(part) for part in version.split(".") if part.isdigit())
+    return parts, model.casefold()
+
+
+def _offered_text_models(models: object) -> list[str]:
+    offered: set[str] = set()
+    for model in models:
+        name = _model_name(model)
+        actions = getattr(model, "supported_actions", None)
+        if not name or not isinstance(actions, (list, tuple, set)) or "generateContent" not in actions:
+            continue
+        if any(marker in name.casefold() for marker in ("image", "tts", "live", "audio")):
+            continue
+        offered.add(name)
+    return sorted(offered, key=_model_sort_key, reverse=True)
+
+
+def _ordered_model_candidates(
+    offered: list[str],
+    configured_model: str,
+) -> list[str]:
+    candidates: list[str] = []
+    for preferred in (configured_model, GEMINI_MODEL):
+        if preferred in offered and preferred not in candidates:
+            candidates.append(preferred)
+    full_flash = sorted(
+        (name for name in offered if "flash" in name.casefold() and "lite" not in name.casefold()),
+        key=_model_sort_key,
+        reverse=True,
+    )
+    flash_lite = sorted(
+        (name for name in offered if "flash-lite" in name.casefold()),
+        key=_model_sort_key,
+        reverse=True,
+    )
+    for model in full_flash + flash_lite:
+        if model not in candidates:
+            candidates.append(model)
+    return candidates[:GEMINI_VALIDATION_MODEL_LIMIT]
+
 
 MODEL_PRESETS = {
     "low": {
@@ -46,15 +234,19 @@ class LLMManager:
         host: str,
         api_key: str | None = None,
         mode: str | None = None,
+        gemini_model: str = GEMINI_MODEL,
     ):
         self.host = host.rstrip("/")
         self._gemini_api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._gemini_client = None
+        self.gemini_model = gemini_model or GEMINI_MODEL
+        self._thinking_config_supported: dict[str, bool] = {}
         configured_mode = (mode or "CLOUD").upper()
         self._mode = configured_mode if configured_mode in {"CLOUD", "LOCAL", "AUTO"} else "CLOUD"
         self._cloud_state_lock = threading.Lock()
         self._cloud_failure_count = 0
         self._cloud_circuit_open_until = 0.0
+        self._cloud_last_error_kind: str | None = None
 
     @staticmethod
     def is_valid_api_key(api_key: str | None) -> bool:
@@ -181,37 +373,140 @@ class LLMManager:
             self._gemini_client = None
             self._cloud_failure_count = 0
             self._cloud_circuit_open_until = 0.0
+            self._cloud_last_error_kind = None
 
-    def validate_api_key(self, api_key: str) -> None:
-        """Perform a minimal live Gemini request without retaining response text."""
+    def _circuit_open_error(self, retry_after: float) -> GeminiProviderError:
+        kind = self._cloud_last_error_kind or "server"
+        message = (
+            f"{GEMINI_ERROR_MESSAGES[kind]} Gemini Cloud is temporarily paused "
+            f"after repeated failures. Retry in {max(1, int(retry_after))} seconds "
+            "or switch to Local mode."
+        )
+        return GeminiProviderError(kind, message)
+
+    def validate_api_key(self, api_key: str) -> GeminiValidationResult:
+        """Check key access first, then select and probe an available text model."""
         normalized = (api_key or "").strip()
         if not self.is_valid_api_key(normalized):
-            raise GeminiUnavailableError("The Gemini API key format is invalid.")
+            raise GeminiProviderError(
+                "invalid_key",
+                "The Gemini API key format is invalid.",
+            )
         try:
             from google import genai
             from google.genai import types
 
             client = genai.Client(api_key=normalized)
-            client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[{
-                    "role": "user",
-                    "parts": [{"text": "Reply with OK"}],
-                }],
-                config=types.GenerateContentConfig(
-                    temperature=0,
-                    max_output_tokens=2,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_budget=0,
-                        include_thoughts=False,
-                    ),
-                ),
-            )
+            listed_models = client.models.list()
+            offered_models = _offered_text_models(listed_models)
         except Exception as exc:
-            raise GeminiUnavailableError(
-                "The Gemini API key is invalid or Google rejected the request "
-                "for this account."
-            ) from exc
+            provider_error = _gemini_provider_error(exc)
+            logger.warning(
+                "Gemini validation failed kind=%s code=%s status=%s",
+                provider_error.kind,
+                provider_error.code,
+                provider_error.status,
+            )
+            if provider_error.kind in {"quota", "model_unavailable"}:
+                return GeminiValidationResult(
+                    accepted=True,
+                    model=None,
+                    kind=provider_error.kind,
+                    message=str(provider_error),
+                )
+            raise provider_error from exc
+
+        candidates = _ordered_model_candidates(
+            offered_models,
+            self.gemini_model,
+        )
+        if not candidates:
+            return GeminiValidationResult(
+                accepted=True,
+                model=None,
+                kind="model_unavailable",
+                message=GEMINI_ERROR_MESSAGES["model_unavailable"],
+            )
+
+        last_error: GeminiProviderError | None = None
+        contents = [{"role": "user", "parts": [{"text": "Reply with OK"}]}]
+        for model in candidates:
+            try:
+                self._generate_content_with_thinking_retry(
+                    client,
+                    types,
+                    model,
+                    contents,
+                    None,
+                    GEMINI_VALIDATION_OUTPUT_TOKENS,
+                    0,
+                )
+            except Exception as exc:
+                provider_error = _gemini_provider_error(exc)
+                logger.warning(
+                    "Gemini model probe failed kind=%s code=%s status=%s",
+                    provider_error.kind,
+                    provider_error.code,
+                    provider_error.status,
+                )
+                if last_error is None or provider_error.kind == "quota":
+                    last_error = provider_error
+                if provider_error.kind in {"quota", "model_unavailable"}:
+                    continue
+                return GeminiValidationResult(
+                    accepted=True,
+                    model=None,
+                    kind=provider_error.kind,
+                    message=str(provider_error),
+                )
+            return GeminiValidationResult(accepted=True, model=model)
+
+        kind = last_error.kind if last_error else "model_unavailable"
+        return GeminiValidationResult(
+            accepted=True,
+            model=None,
+            kind=kind,
+            message=GEMINI_ERROR_MESSAGES[kind],
+        )
+
+    def _generate_content_with_thinking_retry(
+        self,
+        client: object,
+        types: object,
+        model: str,
+        contents: list[dict],
+        system_prompt: str | None,
+        max_output_tokens: int,
+        temperature: float,
+    ):
+        def generate(include_thinking: bool):
+            config_args = {
+                "system_instruction": system_prompt,
+                "temperature": temperature,
+                "max_output_tokens": max_output_tokens,
+            }
+            if include_thinking:
+                config_args["thinking_config"] = types.ThinkingConfig(
+                    thinking_budget=0,
+                    include_thoughts=False,
+                )
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_args),
+            )
+
+        include_thinking = self._thinking_config_supported.get(model, True)
+        try:
+            response = generate(include_thinking)
+        except Exception as exc:
+            if not include_thinking or not _is_thinking_config_error(exc):
+                raise
+            self._thinking_config_supported[model] = False
+            response = generate(False)
+        else:
+            self._thinking_config_supported[model] = include_thinking
+        return response
 
     def _get_gemini_client(self):
         with self._cloud_state_lock:
@@ -261,10 +556,7 @@ class LLMManager:
         with self._cloud_state_lock:
             retry_after = self._cloud_circuit_open_until - time.monotonic()
             if retry_after > 0:
-                raise GeminiUnavailableError(
-                    "Gemini Cloud is temporarily paused after repeated failures. "
-                    f"Retry in {max(1, int(retry_after))} seconds or switch to Local mode."
-                )
+                raise self._circuit_open_error(retry_after)
 
         def worker() -> None:
             try:
@@ -302,22 +594,21 @@ class LLMManager:
                     produced_text += text
                     yield text
                 elif kind == "error":
+                    provider_error = _gemini_provider_error(payload)
                     with self._cloud_state_lock:
                         self._cloud_failure_count += 1
+                        self._cloud_last_error_kind = provider_error.kind
                         if self._cloud_failure_count >= GEMINI_FAILURE_THRESHOLD:
                             self._cloud_circuit_open_until = (
                                 time.monotonic() + GEMINI_CIRCUIT_RESET_SECONDS
                             )
-                    detail = str(payload)
-                    if "API_KEY_INVALID" in detail or "API key not valid" in detail:
-                        raise GeminiUnavailableError(
-                            "The saved Gemini API key is invalid. Replace it in Settings "
-                            "with a valid Gemini API key."
-                        ) from payload
-                    raise GeminiUnavailableError(
-                        "Gemini Cloud request failed. Check your API key or internet "
-                        "connection, or switch to Local mode."
-                    ) from payload
+                    logger.warning(
+                        "Gemini stream failed kind=%s code=%s status=%s",
+                        provider_error.kind,
+                        provider_error.code,
+                        provider_error.status,
+                    )
+                    raise provider_error from payload
                 elif kind == "done":
                     break
         except asyncio.CancelledError:
@@ -341,6 +632,7 @@ class LLMManager:
         with self._cloud_state_lock:
             self._cloud_failure_count = 0
             self._cloud_circuit_open_until = 0.0
+            self._cloud_last_error_kind = None
 
     async def generate_response(self, history: list[dict], system_prompt: str) -> str:
         """Generate with Gemini off-loop and fail fast while its circuit is open."""
@@ -372,28 +664,31 @@ class LLMManager:
         with self._cloud_state_lock:
             retry_after = self._cloud_circuit_open_until - time.monotonic()
             if retry_after > 0:
-                raise GeminiUnavailableError(
-                    "Gemini Cloud is temporarily paused after repeated failures. "
-                    f"Retry in {max(1, int(retry_after))} seconds or switch to Local mode."
-                )
+                raise self._circuit_open_error(retry_after)
 
         try:
             response = self._generate_gemini_response(history, system_prompt)
         except Exception as exc:
+            provider_error = _gemini_provider_error(exc)
             with self._cloud_state_lock:
                 self._cloud_failure_count += 1
+                self._cloud_last_error_kind = provider_error.kind
                 if self._cloud_failure_count >= GEMINI_FAILURE_THRESHOLD:
                     self._cloud_circuit_open_until = (
                         time.monotonic() + GEMINI_CIRCUIT_RESET_SECONDS
                     )
-            raise GeminiUnavailableError(
-                "Gemini Cloud request failed. Check your API key or internet connection, "
-                "or switch to Local mode."
-            ) from exc
+            logger.warning(
+                "Gemini request failed kind=%s code=%s status=%s",
+                provider_error.kind,
+                provider_error.code,
+                provider_error.status,
+            )
+            raise provider_error from exc
 
         with self._cloud_state_lock:
             self._cloud_failure_count = 0
             self._cloud_circuit_open_until = 0.0
+            self._cloud_last_error_kind = None
         return response
 
     def _stream_gemini_response(self, history: list[dict], system_prompt: str):
@@ -411,31 +706,48 @@ class LLMManager:
         if not contents:
             raise RuntimeError("Gemini cannot generate a reply without conversation text.")
 
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt or None,
-            temperature=0.5,
-            max_output_tokens=140,
-            thinking_config=types.ThinkingConfig(
-                thinking_budget=0,
-                include_thoughts=False,
-            ),
-        )
-        stream = self._get_gemini_client().models.generate_content_stream(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=config,
-        )
-
         def chunks():
-            try:
-                for response in stream:
-                    text = getattr(response, "text", None)
-                    if isinstance(text, str) and text:
-                        yield text
-            finally:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
+            client = self._get_gemini_client()
+            include_thinking = self._thinking_config_supported.get(self.gemini_model, True)
+            while True:
+                config_args = {
+                    "system_instruction": system_prompt or None,
+                    "temperature": 0.5,
+                    "max_output_tokens": 140,
+                }
+                if include_thinking:
+                    config_args["thinking_config"] = types.ThinkingConfig(
+                        thinking_budget=0,
+                        include_thoughts=False,
+                    )
+                stream = None
+                emitted_text = False
+                try:
+                    stream = client.models.generate_content_stream(
+                        model=self.gemini_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**config_args),
+                    )
+                    for response in stream:
+                        text = getattr(response, "text", None)
+                        if isinstance(text, str) and text:
+                            emitted_text = True
+                            yield text
+                    self._thinking_config_supported[self.gemini_model] = include_thinking
+                    return
+                except Exception as exc:
+                    if include_thinking and not emitted_text and _is_thinking_config_error(exc):
+                        self._thinking_config_supported[self.gemini_model] = False
+                        include_thinking = False
+                        continue
+                    raise
+                finally:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
 
         return chunks()
 
@@ -453,15 +765,14 @@ class LLMManager:
         if not contents:
             raise RuntimeError("Gemini cannot generate a reply without conversation text.")
 
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt or None,
-            temperature=0.5,
-            max_output_tokens=140,
-        )
-        response = self._get_gemini_client().models.generate_content(
-            model=GEMINI_MODEL,
+        response = self._generate_content_with_thinking_retry(
+            self._get_gemini_client(),
+            types,
+            self.gemini_model,
             contents=contents,
-            config=config,
+            system_prompt=system_prompt or None,
+            max_output_tokens=140,
+            temperature=0.5,
         )
         text = getattr(response, "text", None)
         if not isinstance(text, str) or not text.strip():
