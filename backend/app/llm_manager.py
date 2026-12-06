@@ -103,6 +103,37 @@ class LLMManager:
             self._cloud_failure_count = 0
             self._cloud_circuit_open_until = 0.0
 
+    def validate_api_key(self, api_key: str) -> None:
+        """Perform a minimal live Gemini request without retaining response text."""
+        normalized = (api_key or "").strip()
+        if not self.is_valid_api_key(normalized):
+            raise GeminiUnavailableError("The Gemini API key format is invalid.")
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=normalized)
+            client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[{
+                    "role": "user",
+                    "parts": [{"text": "Reply with OK"}],
+                }],
+                config=types.GenerateContentConfig(
+                    temperature=0,
+                    max_output_tokens=2,
+                    thinking_config=types.ThinkingConfig(
+                        thinking_budget=0,
+                        include_thoughts=False,
+                    ),
+                ),
+            )
+        except Exception as exc:
+            raise GeminiUnavailableError(
+                "The Gemini API key is invalid or Google rejected the request "
+                "for this account."
+            ) from exc
+
     def _get_gemini_client(self):
         with self._cloud_state_lock:
             if not self.gemini_configured:
@@ -198,6 +229,12 @@ class LLMManager:
                             self._cloud_circuit_open_until = (
                                 time.monotonic() + GEMINI_CIRCUIT_RESET_SECONDS
                             )
+                    detail = str(payload)
+                    if "API_KEY_INVALID" in detail or "API key not valid" in detail:
+                        raise GeminiUnavailableError(
+                            "The saved Gemini API key is invalid. Replace it in Settings "
+                            "with a valid Gemini API key."
+                        ) from payload
                     raise GeminiUnavailableError(
                         "Gemini Cloud request failed. Check your API key or internet "
                         "connection, or switch to Local mode."

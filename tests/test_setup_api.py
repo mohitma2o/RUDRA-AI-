@@ -36,6 +36,11 @@ def test_gemini_key_endpoint_requires_auth_and_saves_without_returning_key(monke
         "set_api_key",
         lambda key: configured_keys.append(key),
     )
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: None,
+    )
 
     client = TestClient(app)
     missing_auth = client.post(
@@ -68,6 +73,29 @@ def test_gemini_key_endpoint_rejects_short_keys():
 
     assert response.status_code == 422
     assert "6 to 512" in response.json()["detail"]
+
+
+def test_gemini_key_endpoint_rejects_api_rejected_key(monkeypatch):
+    monkeypatch.setattr(
+        backend_main._llm_manager,
+        "validate_api_key",
+        lambda _key: (_ for _ in ()).throw(
+            backend_main.GeminiUnavailableError(
+                "The Gemini API key is invalid or Google rejected the request "
+                "for this account."
+            )
+        ),
+    )
+    client = TestClient(
+        app,
+        headers={"Authorization": f"Bearer {_API_TOKEN}"},
+    )
+    response = client.post(
+        "/api/settings/gemini-key",
+        json={"api_key": "invalid-but-valid-length-key"},
+    )
+    assert response.status_code == 401
+    assert "invalid" in response.json()["detail"].lower()
 
 
 @pytest.mark.parametrize(

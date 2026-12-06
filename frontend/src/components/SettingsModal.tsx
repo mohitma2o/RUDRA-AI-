@@ -136,41 +136,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
           </label>
           {geminiConfigured ? (
             <p className="text-[10px] text-emerald-300" role="status">
-              Gemini 2.5 Flash is configured. Cloud errors are shown without switching providers.
+              Gemini 2.5 Flash is configured. Replace the key below if Google reports that it is invalid.
             </p>
           ) : typeof llmStatus?.gemini_configured !== 'boolean' ? (
             <p className="text-[10px] text-slate-400" role="status">
               Checking whether a Gemini API key is configured…
             </p>
           ) : (
-            <>
-              <p className="text-[10px] text-slate-400">
-                Add a key to use Gemini for replies. Conversation text is sent to Google; without a key,
-                Rudra uses local Ollama.
-              </p>
-              <form onSubmit={(event) => void saveGeminiKey(event)} className="flex flex-col gap-2">
-                <input
-                  type="password"
-                  value={geminiKey}
-                  onChange={(event) => setGeminiKey(event.target.value)}
-                  minLength={6}
-                  maxLength={512}
-                  autoComplete="off"
-                  placeholder="Gemini API key"
-                  aria-label="Gemini API key"
-                  className="bg-slate-950/70 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
-                />
-                <button
-                  type="submit"
-                  disabled={geminiSaving || !geminiKey.trim()}
-                  className="py-2 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 rounded-lg text-xs font-semibold"
-                >
-                  {geminiSaving ? 'Saving key…' : 'Save Gemini API key'}
-                </button>
-              </form>
-              {geminiError && <p className="text-[10px] text-rose-300" role="alert">{geminiError}</p>}
-            </>
+            <p className="text-[10px] text-slate-400">
+              Add a key to use Gemini for replies. Conversation text is sent to Google.
+            </p>
           )}
+          {(!geminiConfigured || typeof llmStatus?.gemini_configured === 'boolean') && (
+            <form onSubmit={(event) => void saveGeminiKey(event)} className="flex flex-col gap-2">
+              <input
+                type="password"
+                value={geminiKey}
+                onChange={(event) => setGeminiKey(event.target.value)}
+                minLength={6}
+                maxLength={512}
+                autoComplete="off"
+                placeholder={geminiConfigured ? 'Replace Gemini API key' : 'Gemini API key'}
+                aria-label="Gemini API key"
+                className="bg-slate-950/70 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={geminiSaving || !geminiKey.trim()}
+                className="py-2 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 rounded-lg text-xs font-semibold"
+              >
+                {geminiSaving ? 'Validating key…' : geminiConfigured ? 'Replace Gemini API key' : 'Save Gemini API key'}
+              </button>
+            </form>
+          )}
+          {geminiError && <p className="text-[10px] text-rose-300" role="alert">{geminiError}</p>}
         </div>
 
         {/* Ollama Model Selection */}

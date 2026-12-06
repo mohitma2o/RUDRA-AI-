@@ -48,7 +48,7 @@ from app.voice.pipeline import (
 from app.voice.wake import find_wake, strip_wake
 from rudra.identity import check_creator_query, creator_response_language
 from app.documents import router as documents_router, shutdown_document_jobs
-from app.llm_manager import LLMManager
+from app.llm_manager import GeminiUnavailableError, LLMManager
 from app.ollama import OLLAMA_BASE_URL
 from app.tools import hardware as _hardware_tools  # noqa: F401
 from app.tools import browser as _browser_tools    # noqa: F401
@@ -305,6 +305,10 @@ async def save_gemini_api_key(
                 "Gemini API keys must contain 6 to 512 non-whitespace characters."
             ),
         )
+    try:
+        await asyncio.to_thread(_llm_manager.validate_api_key, api_key)
+    except GeminiUnavailableError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     save_user_config({"gemini_api_key": api_key})
     _llm_manager.set_api_key(api_key)

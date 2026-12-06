@@ -1,5 +1,19 @@
 # Agent Work Progress
 
+## Gemini key recovery fix
+
+- Identified the live Cloud failure as `API_KEY_INVALID`; the saved key format
+  passed the length check but Google rejected the key.
+- Gemini key saving now performs a minimal live validation before replacing the
+  persisted key. Rejected or invalid keys return a clear Settings error and are
+  not saved.
+- The Settings modal now always exposes the API-key replacement field, even
+  when a key is already saved, and Gemini stream failures identify an invalid
+  saved key explicitly.
+- Verified focused Gemini/settings/pipeline tests (69 passed) and `npm run build`.
+- Live replacement with a valid user key and real microphone/Cloud round trip
+  remain unverified.
+
 ## WP-S3 — Early first-chunk clause splitting
 
 - Added a shared `StreamSentenceSplitter` for Gemini and Ollama incremental text.
