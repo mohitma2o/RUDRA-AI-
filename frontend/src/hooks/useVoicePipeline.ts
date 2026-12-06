@@ -30,6 +30,15 @@ export function useVoicePipeline() {
         else if (store.state === 'speaking') store.setState('idle');
       },
       (error) => console.error('Audio playback error:', error),
+      (elapsedMs) => {
+        const socket = wsRef.current;
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            type: 'playback_started',
+            elapsed_ms: elapsedMs,
+          }));
+        }
+      },
     );
   }
   const player = playerRef.current;
@@ -68,7 +77,11 @@ export function useVoicePipeline() {
 
     const socket = wsRef.current;
     if (socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: 'utterance', mode: useVoiceStore.getState().mode }));
+      socket.send(JSON.stringify({
+        type: 'utterance',
+        mode: useVoiceStore.getState().mode,
+        vad_end_ms: 0,
+      }));
       socket.send(pcm16.buffer);
     }
   }, [clearUtterance]);

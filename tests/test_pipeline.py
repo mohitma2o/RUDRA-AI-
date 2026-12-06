@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from backend.app.voice.pipeline import script_lang, SENT_END
+from backend.app.voice.pipeline import script_lang, SENT_END, validate_timeline_marks
 from backend.app.voice import pipeline
 import httpx
 
@@ -138,6 +138,26 @@ class TestSentenceEnd:
         text = "Hello world"
         parts = SENT_END.split(text)
         assert len(parts) == 1  # no sentence boundary
+
+
+class TestTimeline:
+    def test_timeline_marks_are_ordered_and_missing_are_tolerated(self):
+        marks = {
+            "vad_end": 0,
+            "stt_done": 420,
+            "route_done": 500,
+            "audio_sent": 1100,
+        }
+        assert validate_timeline_marks(marks) == [
+            "vad_end",
+            "stt_done",
+            "route_done",
+            "audio_sent",
+        ]
+
+    def test_timeline_rejects_negative_marks(self):
+        with pytest.raises(ValueError):
+            validate_timeline_marks({"stt_done": -1})
 
 
 class TestToolTiers:

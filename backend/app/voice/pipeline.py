@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from typing import Awaitable, Callable, Optional
+from collections import deque
 
 import httpx
 
@@ -37,6 +38,34 @@ KOKORO_VOICES = {
 _KOKORO_PIPELINES: dict[str, object] = {}
 _KOKORO_LOCK = threading.Lock()
 _NETWORK_STATUS: tuple[float, bool] | None = None
+LAST_TURN_TIMELINES: deque = deque(maxlen=20)
+
+TIMELINE_MARK_ORDER = (
+    "vad_end",
+    "ws_audio_received",
+    "stt_done",
+    "route_done",
+    "llm_first_token",
+    "first_sentence_ready",
+    "tts_first_byte",
+    "audio_sent",
+    "playback_started",
+)
+
+
+def validate_timeline_marks(marks: dict) -> list[str]:
+    """Return ordered present timeline marks; missing marks are allowed."""
+    if not isinstance(marks, dict):
+        return []
+    present = []
+    for name in TIMELINE_MARK_ORDER:
+        value = marks.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(f"Invalid timeline mark: {name}")
+        present.append(name)
+    return present
 
 SYSTEM = (
     "You are Rudra, a friendly, smart, and intuitive multilingual desktop assistant. "
@@ -225,6 +254,12 @@ async def llm_sentences(
                     "Gemini Cloud request failed. Check your API key or internet "
                     "connection, or switch to Local mode."
                 ) from exc
+            if timing is not None and started_at is not None:
+                first_token_ms = int((time.monotonic() - started_at) * 1000)
+                timing.setdefault("llm_first_token_ms", first_token_ms)
+                timing.setdefault("timeline_ms", {}).setdefault(
+                    "llm_first_token", first_token_ms
+                )
             for sentence in SENT_END.split(reply.strip()):
                 if sentence.strip():
                     await sentence_queue.put(sentence.strip())
@@ -278,9 +313,10 @@ async def _ollama_sentences(
                         continue
                     token = chunk.get("message", {}).get("content", "")
                     if token and timing is not None and started_at is not None:
-                        timing.setdefault(
-                            "llm_first_token_ms",
-                            int((time.monotonic() - started_at) * 1000),
+                        first_token_ms = int((time.monotonic() - started_at) * 1000)
+                        timing.setdefault("llm_first_token_ms", first_token_ms)
+                        timing.setdefault("timeline_ms", {}).setdefault(
+                            "llm_first_token", first_token_ms
                         )
                     buf += token
                     if SENT_END.search(buf):
@@ -317,12 +353,16 @@ async def run_turn(
     voice_override: Optional[str] = None,
     send_lock: Optional[asyncio.Lock] = None,
     llm_manager: Optional[LLMManager] = None,
+    timing: Optional[dict] = None,
+    started_at: Optional[float] = None,
 ) -> None:
     """One complete assistant turn. Cancel this task to interrupt."""
     _lock = send_lock or asyncio.Lock()
     q: asyncio.Queue = asyncio.Queue()
-    t_start = time.monotonic()
-    timing = {}
+    t_start = started_at or time.monotonic()
+    timing = timing if timing is not None else {}
+    timeline = timing.setdefault("timeline_ms", {})
+    timeline.setdefault("route_done", int((time.monotonic() - t_start) * 1000))
 
     producer = asyncio.create_task(
         llm_sentences(history, model, q, timing, t_start, llm_manager)
@@ -340,6 +380,10 @@ async def run_turn(
             lang = script_lang(sentence, user_lang)
             voice = voice_override or VOICES.get(lang, VOICES["en"])
             full_reply.append(sentence)
+            timeline.setdefault(
+                "first_sentence_ready",
+                int((time.monotonic() - t_start) * 1000),
+            )
 
             # Stream reply text to the UI
             async with _lock:
@@ -354,6 +398,10 @@ async def run_turn(
             audio_data, mime = await synth(sentence, voice, lang)
             if seq == 0:
                 timing["tts_first_audio_ms"] = int((time.monotonic() - t_tts) * 1000)
+                timeline.setdefault(
+                    "tts_first_byte",
+                    int((time.monotonic() - t_start) * 1000),
+                )
 
             if audio_data:
                 async with _lock:
@@ -365,10 +413,23 @@ async def run_turn(
                         "mime": mime,
                     })
                     await send_bytes(audio_data)
+                    timeline.setdefault(
+                        "audio_sent",
+                        int((time.monotonic() - t_start) * 1000),
+                    )
 
             seq += 1
 
         timing["total_ms"] = int((time.monotonic() - t_start) * 1000)
+        timeline_record = {
+            "turn": turn,
+            "timeline_ms": timeline,
+            "llm_first_token_ms": timing.get("llm_first_token_ms"),
+            "tts_first_audio_ms": timing.get("tts_first_audio_ms"),
+            "total_ms": timing["total_ms"],
+        }
+        LAST_TURN_TIMELINES.append(timeline_record)
+        print("[LatencyTurn] " + json.dumps(timeline_record, ensure_ascii=False))
         print(
             "[Metrics] Voice turn "
             f"model={model} "

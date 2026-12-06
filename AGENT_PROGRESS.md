@@ -1,5 +1,21 @@
 # Agent Work Progress
 
+## WP-S1 — Timeline instrumentation
+
+- Added named per-turn timeline marks for VAD end, WebSocket audio receipt,
+  STT completion, route decision, first LLM token, first sentence, first TTS
+  byte, audio send, and client playback start. Missing marks are tolerated.
+- Added an authenticated last-20-turn metrics endpoint and compact timeline
+  history in the existing HUD metrics panel.
+- Added `[LatencyTurn]` JSON logging and `scripts/latency_report.py` for p50/p95
+  report generation.
+- Added timeline ordering and negative-mark regression coverage.
+- Baseline Cloud/Local tables could not be measured in this environment;
+  live microphone, network providers, Ollama, and physical TTS/AudioContext
+  behavior remain unverified. No latency numbers are claimed as baseline.
+- Verified `python -m pytest tests -q` (158 passed, 1 skipped, 16 subtests),
+  `npm run test:electron` (2 passed), `npm run build`, and `git diff --check`.
+
 ## Round 2 — Part 1: Ollama and connection status
 
 - Reproduced by source-path and regression checks: the HUD conflated the voice

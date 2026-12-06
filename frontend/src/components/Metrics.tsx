@@ -4,7 +4,7 @@ import { Zap, Activity, Cpu, Check, TriangleAlert } from 'lucide-react';
 
 export const Metrics: React.FC = () => {
   const {
-    timing, isConnected, backendStatus, llmStatus, voiceStatus, settings, systemMetrics,
+    timing, timingHistory, isConnected, backendStatus, llmStatus, voiceStatus, settings, systemMetrics,
   } = useVoiceStore();
   const backendColor = isConnected
     ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
@@ -99,6 +99,22 @@ export const Metrics: React.FC = () => {
           </div>
         )}
       </div>
+      {timingHistory.length > 0 && (
+        <div className="mt-1 max-h-16 overflow-y-auto text-[9px] text-slate-400" aria-label="Last 20 voice turn timelines">
+          {timingHistory.slice(-20).reverse().map((item, index) => (
+            <div
+              key={`${item.turn ?? 'turn'}-${index}`}
+              className="flex gap-2 whitespace-nowrap"
+              title={JSON.stringify(item.timeline_ms || {})}
+            >
+              <span>#{item.turn ?? '-'}</span>
+              <span>LLM {item.llm_first_token_ms ?? '—'}ms</span>
+              <span>TTS {item.tts_first_audio_ms ?? '—'}ms</span>
+              <span>Total {item.total_ms ?? '—'}ms</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

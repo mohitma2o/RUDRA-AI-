@@ -16,6 +16,7 @@ import secrets
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import AsyncIterator, Callable, Optional
 
@@ -37,7 +38,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from app.voice import stt as stt_module
-from app.voice.pipeline import VOICES, run_turn, script_lang, synth
+from app.voice.pipeline import (
+    LAST_TURN_TIMELINES,
+    VOICES,
+    run_turn,
+    script_lang,
+    synth,
+)
 from app.voice.wake import find_wake, strip_wake
 from rudra.identity import check_creator_query, creator_response_language
 from app.documents import router as documents_router, shutdown_document_jobs
@@ -177,6 +184,11 @@ def _require_api_token(authorization: Optional[str] = Header(default=None)) -> N
     expected = f"Bearer {_API_TOKEN}"
     if not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="A valid local API token is required.")
+
+
+@app.get("/api/metrics/turns")
+async def latency_turns(_: None = Depends(_require_api_token)) -> dict:
+    return {"turns": list(LAST_TURN_TIMELINES)}
 
 
 app.include_router(
@@ -552,6 +564,7 @@ class Session:
         self.pending_confirm: Optional[asyncio.Future] = None
         self.llm_status_task: Optional[asyncio.Task] = None
         self.system_metrics_task: Optional[asyncio.Task] = None
+        self.turn_timelines: dict[int, dict] = {}
 
         # Settings (can be updated via 'config' messages)
         cfg = _load_config()
@@ -686,12 +699,25 @@ class Session:
             await asyncio.gather(self.task, return_exceptions=True)
         await self.send_json({"type": "state", "state": "listening"})
 
-    async def start_turn(self, user_text: str, user_lang: str) -> None:
+    async def start_turn(
+        self,
+        user_text: str,
+        user_lang: str,
+        timing: Optional[dict] = None,
+        started_at: Optional[float] = None,
+    ) -> None:
         await self.interrupt()
         self.turn_no += 1
         turn = self.turn_no
         self.history.append({"role": "user", "content": user_text})
         await self.send_json({"type": "state", "state": "thinking"})
+        if timing is not None:
+            self.turn_timelines[turn] = timing
+            timeline = timing.setdefault("timeline_ms", {})
+            timeline.setdefault(
+                "route_done",
+                int((time.monotonic() - (started_at or time.monotonic())) * 1000),
+            )
 
         self.task = asyncio.create_task(
             run_turn(
@@ -704,6 +730,8 @@ class Session:
                 voice_override=self.voice_override,
                 send_lock=self.send_lock,
                 llm_manager=_llm_manager,
+                timing=timing,
+                started_at=started_at,
             )
         )
 
@@ -723,10 +751,19 @@ class Session:
 
     async def process_utterance(self, meta: dict, pcm16: bytes) -> None:
         """Transcribe PCM audio and decide whether to respond."""
+        started_at = time.monotonic()
+        timing = {
+            "timeline_ms": {
+                "vad_end": max(0, int(meta.get("vad_end_ms", 0))),
+                "ws_audio_received": 0,
+            }
+        }
+        timeline = timing["timeline_ms"]
         t_stt = time.monotonic()
         lang_hint = None if self.language == "auto" else self.language
         text, lang = await stt_module.transcribe_async(pcm16, lang_hint)
         stt_ms = int((time.monotonic() - t_stt) * 1000)
+        timeline["stt_done"] = int((time.monotonic() - started_at) * 1000)
 
         if not text.strip():
             await self.send_json({"type": "state", "state": "idle"})
@@ -757,6 +794,7 @@ class Session:
 
         if not command_text.strip():
             command_text = text
+        timeline["route_done"] = int((time.monotonic() - started_at) * 1000)
 
         engine_mode = match_engine_mode_command(command_text)
         if engine_mode:
@@ -784,7 +822,7 @@ class Session:
             await self.speak_direct_reply(result_text, lang)
             return
 
-        await self.start_turn(command_text, lang)
+        await self.start_turn(command_text, lang, timing, started_at)
 
     async def process_text(self, meta: dict) -> None:
         """Process a typed text input (same pipeline, skips STT)."""
@@ -969,6 +1007,19 @@ async def ws_voice(ws: WebSocket) -> None:
 
                 elif msg_type == "interrupt":
                     await session.interrupt()
+
+                elif msg_type == "playback_started":
+                    turn = session.turn_no
+                    timing = session.turn_timelines.get(turn)
+                    if timing is not None:
+                        timeline = timing.setdefault("timeline_ms", {})
+                        timeline["playback_started"] = max(
+                            0,
+                            int(msg.get("elapsed_ms", 0)),
+                        )
+                        for record in LAST_TURN_TIMELINES:
+                            if record.get("turn") == turn:
+                                record["timeline_ms"]["playback_started"] = timeline["playback_started"]
 
                 elif msg_type == "confirm":
                     session.handle_confirm(msg.get("approved", False))

@@ -8,6 +8,7 @@ export interface TimingMetrics {
   llm_first_token_ms?: number;
   tts_first_audio_ms?: number;
   total_ms?: number;
+  timeline_ms?: Record<string, number>;
 }
 
 export interface LLMStatus {
@@ -62,6 +63,7 @@ export interface VoiceStore {
   currentTurn: number;
   lang: string;
   timing: TimingMetrics;
+  timingHistory: Array<TimingMetrics & { turn?: number }>;
   isConnected: boolean;
   backendStatus: BackendStatus;
   backendMessage: string;
@@ -114,6 +116,7 @@ export const useVoiceStore = create<VoiceStore>((set) => ({
   currentTurn: 0,
   lang: 'en',
   timing: {},
+  timingHistory: [],
   isConnected: false,
   backendStatus: 'starting',
   backendMessage: '',
@@ -180,7 +183,14 @@ export const useVoiceStore = create<VoiceStore>((set) => ({
         ],
       };
     }),
-  setTiming: (timing) => set({ timing }),
+  setTiming: (timing) =>
+    set((s) => ({
+      timing,
+      timingHistory: [
+        ...s.timingHistory,
+        { ...timing, turn: s.currentTurn },
+      ].slice(-20),
+    })),
   setConnected: (isConnected) => set({ isConnected }),
   setBackendStatus: (backendStatus, backendMessage = '') => set({ backendStatus, backendMessage }),
   setBackendConfigError: (backendConfigError) => set({ backendConfigError }),

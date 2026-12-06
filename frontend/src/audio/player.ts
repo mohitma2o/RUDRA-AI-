@@ -8,6 +8,7 @@ export class AudioPlayer {
   constructor(
     private readonly onSpeakingChange: (speaking: boolean) => void,
     private readonly onError: (error: unknown) => void,
+    private readonly onPlaybackStarted: (elapsedMs: number) => void = () => {},
   ) {}
 
   get isSpeaking(): boolean {
@@ -45,6 +46,8 @@ export class AudioPlayer {
     this.playing = true;
     this.onSpeakingChange(true);
     const generation = this.generation;
+    const playbackStart = performance.now();
+    let reportedPlaybackStart = false;
 
     try {
       const context = this.getContext();
@@ -70,6 +73,10 @@ export class AudioPlayer {
         await new Promise<void>((resolve) => {
           source.onended = () => resolve();
           source.start();
+          if (!reportedPlaybackStart) {
+            reportedPlaybackStart = true;
+            this.onPlaybackStarted(Math.max(0, Math.round(performance.now() - playbackStart)));
+          }
         });
         if (generation === this.generation) this.currentSource = null;
       }

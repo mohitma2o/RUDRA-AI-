@@ -80,6 +80,22 @@ Rudra sends timing events for individual voice turns so actual device behavior
 can be measured locally; the estimates above have not been independently
 benchmarked across supported hardware.
 
+### Per-turn latency instrumentation
+
+The HUD metrics panel retains the last 20 voice-turn timing summaries. Backend
+turn logs include named monotonic marks for VAD endpointing, WebSocket audio
+receipt, STT completion, routing, first LLM token, first sentence, TTS, audio
+send, and client playback start. Generate a p50/p95 report from captured backend
+logs with:
+
+```powershell
+python scripts\latency_report.py C:\path\to\backend.log
+```
+
+Missing timeline marks are handled safely. These measurements are diagnostics,
+not a substitute for the live microphone, Cloud, Local Ollama, TTS, and physical
+audio acceptance tests listed in `AGENT_PROGRESS.md`.
+
 ---
 
 ## ✨ Key Capabilities
@@ -276,6 +292,15 @@ allowlisting, document processing, and persistence. The Electron logger tests
 verify bounded rotation and retention. The build checks the frontend and
 desktop TypeScript.
 
+At this checkpoint, automated verification is:
+
+- Python: 158 passed, 1 skipped
+- Electron logger: 2 passed
+- Frontend/Electron production build: passed
+
+Live microphone, Cloud, Local Ollama, Edge TTS, and physical playback behavior
+still require manual Windows testing.
+
 ---
 
 ## 📁 Repository Layout
@@ -304,6 +329,7 @@ RUDRA-AI-/
 │   ├── models/rudra.onnx   # Trained wake-word model (tracked in git)
 │   ├── skills/             # Vision, system, file, and OCR skills
 │   └── config.json         # Runtime config
+├── scripts/                # Development diagnostics and latency reporting
 └── tests/                  # Python and Electron automated test suites
 ```
 
