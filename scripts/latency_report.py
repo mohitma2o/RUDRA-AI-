@@ -7,15 +7,13 @@ from pathlib import Path
 
 
 MARKS = (
-    "vad_end",
+    "server_stt_ms",
     "ws_audio_received",
-    "stt_done",
     "route_done",
     "llm_first_token",
     "first_sentence_ready",
     "tts_first_byte",
     "audio_sent",
-    "playback_started",
 )
 
 
@@ -59,19 +57,41 @@ def main() -> None:
         return
 
     print(f"Voice turns: {len(records)}")
-    for index, mark in enumerate(MARKS):
+    kinds = ("LLM", "fast_path", "typed")
+    print("Perceived latency (client vad_end -> first playback):")
+    for kind in kinds:
         values = [
-            float(record["timeline_ms"][mark])
+            float(record["perceived_ms"])
             for record in records
-            if isinstance(record.get("timeline_ms"), dict)
-            and isinstance(record["timeline_ms"].get(mark), (int, float))
+            if record.get("turn_kind", "LLM") == kind
+            and isinstance(record.get("perceived_ms"), (int, float))
         ]
-        if not values:
+        if values:
+            print(
+                f"{kind}: p50={percentile(values, 0.50):.0f}ms "
+                f"p95={percentile(values, 0.95):.0f}ms"
+            )
+    for kind in kinds:
+        kind_records = [
+            record for record in records
+            if record.get("turn_kind", "LLM") == kind
+        ]
+        if not kind_records:
             continue
-        print(
-            f"{mark}: p50={percentile(values, 0.50):.0f}ms "
-            f"p95={percentile(values, 0.95):.0f}ms"
-        )
+        print(f"{kind} server stage durations:")
+        for mark in MARKS:
+            values = [
+                float(record["timeline_ms"][mark])
+                for record in kind_records
+                if isinstance(record.get("timeline_ms"), dict)
+                and isinstance(record["timeline_ms"].get(mark), (int, float))
+            ]
+            if not values:
+                continue
+            print(
+                f"  {mark}: p50={percentile(values, 0.50):.0f}ms "
+                f"p95={percentile(values, 0.95):.0f}ms"
+            )
 
 
 if __name__ == "__main__":

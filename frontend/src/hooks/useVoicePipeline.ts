@@ -21,6 +21,9 @@ export function useVoicePipeline() {
   const silenceSamplesRef = useRef(0);
   const noiseFloorRef = useRef(0.005);
   const isCollectingSpeechRef = useRef(false);
+  // Absolute value from this page's monotonic performance clock. It is used only
+  // for client-side vad_end -> playback_started measurements.
+  const vadEndAtRef = useRef<number | null>(null);
 
   if (!playerRef.current) {
     playerRef.current = new AudioPlayer(
@@ -30,11 +33,12 @@ export function useVoicePipeline() {
         else if (store.state === 'speaking') store.setState('idle');
       },
       (error) => console.error('Audio playback error:', error),
-      (elapsedMs) => {
+      (turn, elapsedMs) => {
         const socket = wsRef.current;
         if (socket?.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({
             type: 'playback_started',
+            turn,
             elapsed_ms: elapsedMs,
           }));
         }
@@ -74,13 +78,16 @@ export function useVoicePipeline() {
       const sample = Math.max(-1, Math.min(1, merged[index]));
       pcm16[index] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
     }
+    const vadEndAt = performance.now();
+    vadEndAtRef.current = vadEndAt;
+    playerRef.current?.setVadEnd(vadEndAt);
 
     const socket = wsRef.current;
     if (socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({
         type: 'utterance',
         mode: useVoiceStore.getState().mode,
-        vad_end_ms: 0,
+        vad_end_client_ms: vadEndAt,
       }));
       socket.send(pcm16.buffer);
     }
@@ -185,7 +192,7 @@ export function useVoicePipeline() {
               break;
           }
         } else if (event.data instanceof ArrayBuffer && pendingAudioMeta) {
-          player.enqueue(event.data);
+          player.enqueue(event.data, pendingAudioMeta.turn);
           pendingAudioMeta = null;
         }
       };

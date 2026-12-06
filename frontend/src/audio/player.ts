@@ -1,6 +1,6 @@
 export class AudioPlayer {
   private context: AudioContext | null = null;
-  private queue: ArrayBuffer[] = [];
+  private queue: Array<{ turn: number; audio: ArrayBuffer }> = [];
   private currentSource: AudioBufferSourceNode | null = null;
   private generation = 0;
   private playing = false;
@@ -8,16 +8,21 @@ export class AudioPlayer {
   constructor(
     private readonly onSpeakingChange: (speaking: boolean) => void,
     private readonly onError: (error: unknown) => void,
-    private readonly onPlaybackStarted: (elapsedMs: number) => void = () => {},
+    private readonly onPlaybackStarted: (turn: number, elapsedMs: number) => void = () => {},
+    private vadEndAt: number | null = null,
   ) {}
 
   get isSpeaking(): boolean {
     return this.playing;
   }
 
-  enqueue(audioData: ArrayBuffer): void {
-    this.queue.push(audioData);
+  enqueue(audioData: ArrayBuffer, turn: number = 0): void {
+    this.queue.push({ turn, audio: audioData });
     void this.playNext();
+  }
+
+  setVadEnd(vadEndAt: number | null): void {
+    this.vadEndAt = vadEndAt;
   }
 
   stop(): void {
@@ -54,8 +59,10 @@ export class AudioPlayer {
       if (context.state === 'suspended') await context.resume();
 
       while (this.queue.length > 0 && generation === this.generation) {
-        const encoded = this.queue.shift();
-        if (!encoded) continue;
+        const queued = this.queue.shift();
+        if (!queued) continue;
+        const encoded = queued.audio;
+        const turn = queued.turn;
 
         let audio: AudioBuffer;
         try {
@@ -75,7 +82,10 @@ export class AudioPlayer {
           source.start();
           if (!reportedPlaybackStart) {
             reportedPlaybackStart = true;
-            this.onPlaybackStarted(Math.max(0, Math.round(performance.now() - playbackStart)));
+            const perceivedMs = this.vadEndAt === null
+              ? Math.max(0, Math.round(performance.now() - playbackStart))
+              : Math.max(0, Math.round(performance.now() - this.vadEndAt));
+            this.onPlaybackStarted(turn, perceivedMs);
           }
         });
         if (generation === this.generation) this.currentSource = null;

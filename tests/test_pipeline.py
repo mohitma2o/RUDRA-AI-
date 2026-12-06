@@ -159,6 +159,60 @@ class TestTimeline:
         with pytest.raises(ValueError):
             validate_timeline_marks({"stt_done": -1})
 
+    def test_playback_started_matches_turn_not_current_turn(self):
+        from backend.app.main import apply_playback_timeline
+
+        turn_timelines = {
+            4: {"timeline_ms": {}},
+            5: {"timeline_ms": {}},
+        }
+        records = [{"turn": 4, "timeline_ms": {}}, {"turn": 5, "timeline_ms": {}}]
+
+        assert apply_playback_timeline(turn_timelines, records, 4, 812)
+        assert turn_timelines[4]["perceived_ms"] == 812
+        assert "playback_started" not in turn_timelines[5]["timeline_ms"]
+        assert records[0]["perceived_ms"] == 812
+        assert records[1].get("perceived_ms") is None
+
+    def test_unknown_late_playback_turn_is_tolerated(self):
+        from backend.app.main import apply_playback_timeline
+
+        assert apply_playback_timeline({}, [], 999, 500) is False
+
+    def test_fast_path_direct_reply_produces_timeline_record(self, monkeypatch):
+        import asyncio
+        import backend.app.main as main
+
+        class FakeWebSocket:
+            async def send_text(self, _text):
+                return None
+
+            async def send_bytes(self, _data):
+                return None
+
+        async def fake_synth(_text, _voice, _lang):
+            return b"audio", "audio/wav"
+
+        monkeypatch.setattr(main, "synth", fake_synth)
+
+        async def run():
+            session = main.Session(FakeWebSocket())
+            timing = {"timeline_ms": {"route_done": 12}, "turn_kind": "fast_path"}
+            await session.speak_direct_reply(
+                "Volume set.",
+                "en",
+                interrupt_current=False,
+                timing=timing,
+                started_at=asyncio.get_running_loop().time() - 0.05,
+                turn_kind="fast_path",
+            )
+            assert main.LAST_TURN_TIMELINES
+            record = main.LAST_TURN_TIMELINES[-1]
+            assert record["turn_kind"] == "fast_path"
+            assert record["timeline_ms"]["route_done"] >= 0
+
+        asyncio.run(run())
+
 
 class TestToolTiers:
     """Ensure CONFIRM tools never run without approval."""

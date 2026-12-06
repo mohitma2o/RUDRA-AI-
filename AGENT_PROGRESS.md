@@ -1,5 +1,21 @@
 # Agent Work Progress
 
+## WP-S1b — Timeline correctness
+
+- Replaced client `vad_end_ms: 0` with a `performance.now()` VAD-end timestamp
+  and reported perceived latency as VAD end → first playback on the same
+  client clock.
+- Added server WebSocket receipt and explicit server STT/stage timing fields.
+  Cross-clock subtraction is not used.
+- `playback_started` now carries and matches the exact turn number.
+- Fast-path, creator-query, and typed turns now produce timeline records.
+- Extended `latency_report.py` for perceived and kind-separated server stage
+  p50/p95 output, while omitted marks remain safe.
+- Live baseline measurements are not available. No Cloud/Local/fast-path
+  physical latency numbers are claimed.
+- Verified `python -m pytest tests -q` (161 passed, 1 skipped, 16 subtests),
+  `npm run test:electron` (2 passed), `npm run build`, and `git diff --check`.
+
 ## WP-S1 — Timeline instrumentation
 
 - Added named per-turn timeline marks for VAD end, WebSocket audio receipt,

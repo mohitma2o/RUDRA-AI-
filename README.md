@@ -96,6 +96,12 @@ Missing timeline marks are handled safely. These measurements are diagnostics,
 not a substitute for the live microphone, Cloud, Local Ollama, TTS, and physical
 audio acceptance tests listed in `AGENT_PROGRESS.md`.
 
+The headline `perceived_ms` is client-clock latency from VAD end to first audio
+playback and has no cross-machine clock subtraction. Server fields such as
+`server_stt_ms`, `route_done`, `llm_first_token`, `tts_first_byte`, and
+`audio_sent` are server monotonic stage durations. Reports separate LLM,
+fast-path, and typed turns.
+
 ---
 
 ## ✨ Key Capabilities

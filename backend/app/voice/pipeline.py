@@ -423,10 +423,13 @@ async def run_turn(
         timing["total_ms"] = int((time.monotonic() - t_start) * 1000)
         timeline_record = {
             "turn": turn,
+            "turn_kind": timing.get("turn_kind", "LLM"),
             "timeline_ms": timeline,
             "llm_first_token_ms": timing.get("llm_first_token_ms"),
             "tts_first_audio_ms": timing.get("tts_first_audio_ms"),
             "total_ms": timing["total_ms"],
+            "vad_end_client_ms": timing.get("vad_end_client_ms", 0),
+            "perceived_ms": timing.get("perceived_ms"),
         }
         LAST_TURN_TIMELINES.append(timeline_record)
         print("[LatencyTurn] " + json.dumps(timeline_record, ensure_ascii=False))

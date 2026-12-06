@@ -67,6 +67,28 @@ _llm_manager = LLMManager(
 _startup_greeting_sent = False
 
 
+def apply_playback_timeline(
+    turn_timelines: dict,
+    records: object,
+    turn: int,
+    elapsed_ms: int,
+) -> bool:
+    """Attach perceived latency to the exact turn, tolerating late/unknown messages."""
+    timing = turn_timelines.get(turn)
+    if timing is None:
+        return False
+    perceived_ms = max(0, int(elapsed_ms))
+    timeline = timing.setdefault("timeline_ms", {})
+    timeline["playback_started"] = perceived_ms
+    timing["perceived_ms"] = perceived_ms
+    if hasattr(records, "__iter__"):
+        for record in records:
+            if isinstance(record, dict) and record.get("turn") == turn:
+                record["timeline_ms"]["playback_started"] = perceived_ms
+                record["perceived_ms"] = perceived_ms
+    return True
+
+
 def _startup_greeting_text(hour: int, language: str) -> tuple[str, str]:
     engine = "Gemini Cloud Mode" if _llm_manager.mode == "CLOUD" else "Local mode"
     if language.startswith("hi"):
@@ -606,12 +628,27 @@ class Session:
         user_lang: str,
         *,
         interrupt_current: bool = True,
+        timing: Optional[dict] = None,
+        started_at: Optional[float] = None,
+        turn_kind: str = "typed",
     ) -> None:
         """Speak a direct result without running Ollama."""
         if interrupt_current:
             await self.interrupt()
         self.turn_no += 1
         turn = self.turn_no
+        if timing is None:
+            timing = {
+                "timeline_ms": {},
+                "turn_kind": turn_kind,
+                "vad_end_client_ms": 0,
+            }
+        else:
+            timing["turn_kind"] = turn_kind
+        timeline = timing.setdefault("timeline_ms", {})
+        if started_at is not None:
+            timeline["route_done"] = int((time.monotonic() - started_at) * 1000)
+        self.turn_timelines[turn] = timing
         self.history.append({"role": "assistant", "content": reply_text})
 
         lang = script_lang(reply_text, user_lang)
@@ -624,7 +661,11 @@ class Session:
                 "text": reply_text,
             })
 
+        tts_started = time.monotonic()
         audio_data, mime = await synth(reply_text, voice, lang)
+        timeline = timing.setdefault("timeline_ms", {})
+        if started_at is not None:
+            timeline["tts_first_byte"] = int((time.monotonic() - tts_started) * 1000)
         if audio_data:
             async with self.send_lock:
                 await self.send_json({
@@ -635,10 +676,21 @@ class Session:
                     "mime": mime,
                 })
                 await self.send_bytes(audio_data)
+                if started_at is not None:
+                    timeline["audio_sent"] = int((time.monotonic() - started_at) * 1000)
 
         async with self.send_lock:
             await self.send_json({"type": "turn_end", "turn": turn})
             await self.send_json({"type": "state", "state": "idle"})
+        record = {
+            "turn": turn,
+            "turn_kind": turn_kind,
+            "timeline_ms": timeline,
+            "vad_end_client_ms": timing.get("vad_end_client_ms", 0),
+            "perceived_ms": timing.get("perceived_ms"),
+            "total_ms": int((time.monotonic() - started_at) * 1000) if started_at else None,
+        }
+        LAST_TURN_TIMELINES.append(record)
 
     # -----------------------------------------------------------------------
     # Sending helpers
@@ -751,12 +803,16 @@ class Session:
 
     async def process_utterance(self, meta: dict, pcm16: bytes) -> None:
         """Transcribe PCM audio and decide whether to respond."""
-        started_at = time.monotonic()
+        ws_received_at = float(meta.get("_ws_audio_received_monotonic", time.monotonic()))
+        started_at = ws_received_at
         timing = {
             "timeline_ms": {
-                "vad_end": max(0, int(meta.get("vad_end_ms", 0))),
+                "vad_end": 0,
                 "ws_audio_received": 0,
-            }
+                "server_stt_ms": 0,
+            },
+            "turn_kind": "LLM",
+            "vad_end_client_ms": max(0.0, float(meta.get("vad_end_client_ms", 0))),
         }
         timeline = timing["timeline_ms"]
         t_stt = time.monotonic()
@@ -764,6 +820,7 @@ class Session:
         text, lang = await stt_module.transcribe_async(pcm16, lang_hint)
         stt_ms = int((time.monotonic() - t_stt) * 1000)
         timeline["stt_done"] = int((time.monotonic() - started_at) * 1000)
+        timeline["server_stt_ms"] = stt_ms
 
         if not text.strip():
             await self.send_json({"type": "state", "state": "idle"})
@@ -801,12 +858,18 @@ class Session:
             await self.change_engine_mode(engine_mode, lang)
             return
 
-        if await self.respond_to_creator_query(command_text, lang):
+        if await self.respond_to_creator_query(
+            command_text,
+            lang,
+            timing=timing,
+            started_at=started_at,
+        ):
             return
 
         # Fast-path intent matching before hitting LLM
         fast_match = match_fast_path(command_text)
         if fast_match:
+            timing["turn_kind"] = "fast_path"
             tool_name, tool_args = fast_match
             result_text = await execute(
                 tool_name,
@@ -819,7 +882,13 @@ class Session:
                     "language": lang,
                 },
             )
-            await self.speak_direct_reply(result_text, lang)
+            await self.speak_direct_reply(
+                result_text,
+                lang,
+                timing=timing,
+                started_at=started_at,
+                turn_kind="fast_path",
+            )
             return
 
         await self.start_turn(command_text, lang, timing, started_at)
@@ -829,6 +898,12 @@ class Session:
         text = meta.get("text", "").strip()
         if not text:
             return
+        started_at = time.monotonic()
+        timing = {
+            "timeline_ms": {"ws_audio_received": 0},
+            "turn_kind": "typed",
+            "vad_end_client_ms": 0,
+        }
         lang = script_lang(text, "en")
         await self.send_json({"type": "transcript", "text": text, "lang": lang})
 
@@ -837,12 +912,13 @@ class Session:
             await self.change_engine_mode(engine_mode, lang)
             return
 
-        if await self.respond_to_creator_query(text, lang):
+        if await self.respond_to_creator_query(text, lang, timing=timing, started_at=started_at):
             return
 
         # Fast-path intent matching before hitting LLM
         fast_match = match_fast_path(text)
         if fast_match:
+            timing["turn_kind"] = "fast_path"
             tool_name, tool_args = fast_match
             result_text = await execute(
                 tool_name,
@@ -855,19 +931,45 @@ class Session:
                     "language": lang,
                 },
             )
-            await self.speak_direct_reply(result_text, lang)
+            await self.speak_direct_reply(
+                result_text,
+                lang,
+                timing=timing,
+                started_at=started_at,
+                turn_kind="fast_path",
+            )
             return
 
-        await self.start_turn(text, lang)
+        await self.start_turn(text, lang, timing, started_at)
 
-    async def respond_to_creator_query(self, text: str, language: str) -> bool:
+    async def respond_to_creator_query(
+        self,
+        text: str,
+        language: str,
+        timing: Optional[dict] = None,
+        started_at: Optional[float] = None,
+    ) -> bool:
         matched, reply = check_creator_query(text)
         if not matched:
             return False
         response_language = creator_response_language(text, language)
         await self.interrupt()
         self.history.append({"role": "user", "content": text})
-        await self.speak_direct_reply(reply, response_language, interrupt_current=False)
+        if timing is None and started_at is None:
+            await self.speak_direct_reply(
+                reply,
+                response_language,
+                interrupt_current=False,
+            )
+        else:
+            await self.speak_direct_reply(
+                reply,
+                response_language,
+                interrupt_current=False,
+                timing=timing,
+                started_at=started_at,
+                turn_kind="fast_path",
+            )
         return True
 
     async def update_config(self, cfg: dict) -> None:
@@ -1009,17 +1111,13 @@ async def ws_voice(ws: WebSocket) -> None:
                     await session.interrupt()
 
                 elif msg_type == "playback_started":
-                    turn = session.turn_no
-                    timing = session.turn_timelines.get(turn)
-                    if timing is not None:
-                        timeline = timing.setdefault("timeline_ms", {})
-                        timeline["playback_started"] = max(
-                            0,
-                            int(msg.get("elapsed_ms", 0)),
-                        )
-                        for record in LAST_TURN_TIMELINES:
-                            if record.get("turn") == turn:
-                                record["timeline_ms"]["playback_started"] = timeline["playback_started"]
+                    turn = int(msg.get("turn", 0))
+                    apply_playback_timeline(
+                        session.turn_timelines,
+                        LAST_TURN_TIMELINES,
+                        turn,
+                        int(msg.get("elapsed_ms", 0)),
+                    )
 
                 elif msg_type == "confirm":
                     session.handle_confirm(msg.get("approved", False))
@@ -1032,6 +1130,7 @@ async def ws_voice(ws: WebSocket) -> None:
                 pcm = data["bytes"]
                 meta = pending_meta
                 pending_meta = None
+                meta["_ws_audio_received_monotonic"] = time.monotonic()
                 await session.process_utterance(meta, pcm)
 
     except WebSocketDisconnect:
