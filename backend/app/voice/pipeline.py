@@ -244,25 +244,56 @@ async def llm_sentences(
                     "or switch to Local mode."
                 )
             try:
-                reply = await llm_manager.generate_response(history, SYSTEM)
+                stop_event = threading.Event()
+                buf = ""
+                stream_method = getattr(llm_manager, "stream_response", None)
+                if callable(stream_method):
+                    async for chunk in stream_method(
+                        history,
+                        SYSTEM,
+                        stop_event=stop_event,
+                    ):
+                        buf += chunk
+                        if timing is not None and started_at is not None:
+                            first_token_ms = int((time.monotonic() - started_at) * 1000)
+                            timing.setdefault("llm_first_token_ms", first_token_ms)
+                            timing.setdefault("timeline_ms", {}).setdefault(
+                                "llm_first_token", first_token_ms
+                            )
+                        if SENT_END.search(buf):
+                            *done, buf = SENT_END.split(buf)
+                            for sentence in done:
+                                sentence = sentence.strip()
+                                if sentence:
+                                    await sentence_queue.put(sentence)
+                else:
+                    # Backward-compatible fake managers used by non-voice callers/tests.
+                    reply = await llm_manager.generate_response(history, SYSTEM)
+                    if timing is not None and started_at is not None:
+                        timing.setdefault(
+                            "llm_first_token_ms",
+                            int((time.monotonic() - started_at) * 1000),
+                        )
+                    buf = ""
+                    for sentence in SENT_END.split(reply.strip()):
+                        sentence = sentence.strip()
+                        if sentence:
+                            await sentence_queue.put(sentence)
+                if "buf" in locals() and buf.strip():
+                    await sentence_queue.put(buf.strip())
             except asyncio.CancelledError:
+                if "stop_event" in locals():
+                    stop_event.set()
                 raise
             except GeminiUnavailableError:
+                if "buf" in locals() and buf.strip():
+                    await sentence_queue.put(buf.strip())
                 raise
             except Exception as exc:
                 raise GeminiUnavailableError(
                     "Gemini Cloud request failed. Check your API key or internet "
                     "connection, or switch to Local mode."
                 ) from exc
-            if timing is not None and started_at is not None:
-                first_token_ms = int((time.monotonic() - started_at) * 1000)
-                timing.setdefault("llm_first_token_ms", first_token_ms)
-                timing.setdefault("timeline_ms", {}).setdefault(
-                    "llm_first_token", first_token_ms
-                )
-            for sentence in SENT_END.split(reply.strip()):
-                if sentence.strip():
-                    await sentence_queue.put(sentence.strip())
             return
 
         await _ollama_sentences(history, model, sentence_queue, timing, started_at)

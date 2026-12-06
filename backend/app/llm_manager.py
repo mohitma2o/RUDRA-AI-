@@ -120,6 +120,112 @@ class LLMManager:
                 self._gemini_client = genai.Client(api_key=self._gemini_api_key)
             return self._gemini_client
 
+    async def stream_response(
+        self,
+        history: list[dict],
+        system_prompt: str,
+        stop_event: threading.Event | None = None,
+    ):
+        """Yield Gemini text chunks, using one worker thread and an asyncio queue."""
+        for message in reversed(history):
+            if message.get("role") != "user":
+                continue
+            is_creator_query, creator_reply = check_creator_query(
+                str(message.get("content", ""))
+            )
+            if is_creator_query:
+                yield creator_reply
+                return
+            break
+
+        if not self.gemini_configured:
+            raise GeminiUnavailableError(
+                "A valid Gemini API key is not configured. Add one in Settings "
+                "or switch to Local mode."
+            )
+
+        stop = stop_event or threading.Event()
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        with self._cloud_state_lock:
+            retry_after = self._cloud_circuit_open_until - time.monotonic()
+            if retry_after > 0:
+                raise GeminiUnavailableError(
+                    "Gemini Cloud is temporarily paused after repeated failures. "
+                    f"Retry in {max(1, int(retry_after))} seconds or switch to Local mode."
+                )
+
+        def worker() -> None:
+            try:
+                stream = self._stream_gemini_response(history, system_prompt)
+                for chunk in stream:
+                    if stop.is_set():
+                        break
+                    loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
+            except Exception as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+            finally:
+                close = getattr(locals().get("stream"), "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+        thread = threading.Thread(target=worker, name="rudra-gemini-stream", daemon=True)
+        thread.start()
+
+        first_chunk = False
+        produced_text = ""
+        try:
+            while True:
+                kind, payload = await queue.get()
+                if stop.is_set():
+                    break
+                if kind == "chunk":
+                    text = str(payload)
+                    if not text:
+                        continue
+                    first_chunk = True
+                    produced_text += text
+                    yield text
+                elif kind == "error":
+                    with self._cloud_state_lock:
+                        self._cloud_failure_count += 1
+                        if self._cloud_failure_count >= GEMINI_FAILURE_THRESHOLD:
+                            self._cloud_circuit_open_until = (
+                                time.monotonic() + GEMINI_CIRCUIT_RESET_SECONDS
+                            )
+                    raise GeminiUnavailableError(
+                        "Gemini Cloud request failed. Check your API key or internet "
+                        "connection, or switch to Local mode."
+                    ) from payload
+                elif kind == "done":
+                    break
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        finally:
+            stop.set()
+            await asyncio.sleep(0)
+            thread.join(timeout=0.25)
+
+        if not first_chunk:
+            with self._cloud_state_lock:
+                self._cloud_failure_count += 1
+                if self._cloud_failure_count >= GEMINI_FAILURE_THRESHOLD:
+                    self._cloud_circuit_open_until = (
+                        time.monotonic() + GEMINI_CIRCUIT_RESET_SECONDS
+                    )
+            if not produced_text:
+                raise GeminiUnavailableError("Gemini returned an empty response.")
+
+        with self._cloud_state_lock:
+            self._cloud_failure_count = 0
+            self._cloud_circuit_open_until = 0.0
+
     async def generate_response(self, history: list[dict], system_prompt: str) -> str:
         """Generate with Gemini off-loop and fail fast while its circuit is open."""
         for message in reversed(history):
@@ -173,6 +279,49 @@ class LLMManager:
             self._cloud_failure_count = 0
             self._cloud_circuit_open_until = 0.0
         return response
+
+    def _stream_gemini_response(self, history: list[dict], system_prompt: str):
+        """Create a synchronous Gemini stream with voice-sized output limits."""
+        from google.genai import types
+
+        contents = [
+            {
+                "role": "model" if message.get("role") == "assistant" else "user",
+                "parts": [{"text": str(message.get("content", ""))}],
+            }
+            for message in history[-8:]
+            if message.get("role") in {"user", "assistant"} and message.get("content")
+        ]
+        if not contents:
+            raise RuntimeError("Gemini cannot generate a reply without conversation text.")
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt or None,
+            temperature=0.5,
+            max_output_tokens=140,
+            thinking_config=types.ThinkingConfig(
+                thinking_budget=0,
+                include_thoughts=False,
+            ),
+        )
+        stream = self._get_gemini_client().models.generate_content_stream(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=config,
+        )
+
+        def chunks():
+            try:
+                for response in stream:
+                    text = getattr(response, "text", None)
+                    if isinstance(text, str) and text:
+                        yield text
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+
+        return chunks()
 
     def _generate_gemini_response(self, history: list[dict], system_prompt: str) -> str:
         from google.genai import types

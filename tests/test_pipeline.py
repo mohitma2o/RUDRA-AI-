@@ -371,6 +371,40 @@ def test_llm_sentences_raises_typed_error_when_ollama_is_unreachable(monkeypatch
     asyncio.run(run())
 
 
+def test_gemini_stream_reaches_sentence_queue_before_stream_finishes():
+    state = {"finished": False}
+
+    class FakeLLMManager:
+        gemini_configured = True
+        mode = "CLOUD"
+
+        async def stream_response(self, history, system_prompt, stop_event=None):
+            assert history == [{"role": "user", "content": "Hello"}]
+            assert system_prompt == pipeline.SYSTEM
+            yield "Hello "
+            await asyncio.sleep(0)
+            yield "there. "
+            await asyncio.sleep(0.05)
+            state["finished"] = True
+            yield "This arrives later."
+
+    async def run():
+        queue = asyncio.Queue()
+        task = asyncio.create_task(pipeline.llm_sentences(
+            [{"role": "user", "content": "Hello"}],
+            "voice-model",
+            queue,
+            llm_manager=FakeLLMManager(),
+        ))
+        first = await asyncio.wait_for(queue.get(), timeout=0.02)
+        assert first == "Hello there."
+        assert state["finished"] is False
+        await task
+        return await queue.get(), await queue.get()
+
+    assert asyncio.run(run()) == ("This arrives later.", None)
+
+
 def test_gemini_reply_is_split_into_sentences():
     class FakeLLMManager:
         gemini_configured = True

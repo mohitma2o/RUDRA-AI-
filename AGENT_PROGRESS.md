@@ -1,5 +1,23 @@
 # Agent Work Progress
 
+## WP-S2 — Gemini streaming
+
+- Added `LLMManager.stream_response()` using `generate_content_stream` in a
+  worker thread and an asyncio queue.
+- Cloud and Local reply text now share the same incremental sentence queue path.
+  Streamed chunks reach the queue before the stream finishes.
+- Preserved the creator-query shortcut, three-failure circuit breaker, empty
+  response behavior, and non-streaming `generate_response()` API.
+- Cancellation sets a `threading.Event`, closes the synchronous iterator where
+  supported, and joins the worker with a bounded timeout.
+- Verified the installed `google-genai` 3.0.0 API and configured
+  `ThinkingConfig(thinking_budget=0, include_thoughts=False)` to disable
+  thinking tokens for voice requests.
+- Verified `python -m pytest tests -q` (166 passed, 1 skipped, 16 subtests),
+  `npm run test:electron` (2 passed), `npm run build`, and `git diff --check`.
+- **Not verified:** live Gemini streaming latency and real network/microphone
+  behavior. No live improvement or latency number is claimed.
+
 ## WP-S1b — Timeline correctness
 
 - Replaced client `vad_end_ms: 0` with a `performance.now()` VAD-end timestamp

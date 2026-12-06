@@ -1,5 +1,6 @@
 import asyncio
 import time
+import threading
 from types import SimpleNamespace
 
 from backend.app import llm_manager
@@ -76,6 +77,42 @@ def test_gemini_response_uses_flash_and_conversation_history():
     assert calls["model"] == llm_manager.GEMINI_MODEL == "gemini-2.5-flash"
     assert [item["role"] for item in calls["contents"]] == ["user", "model", "user"]
     assert calls["config"].system_instruction == "Be brief."
+
+
+def test_gemini_stream_config_disables_thinking_and_yields_chunks():
+    calls = {}
+
+    class FakeStream:
+        def __iter__(self):
+            yield SimpleNamespace(text="Hello ")
+            yield SimpleNamespace(text="there.")
+
+        def close(self):
+            calls["closed"] = True
+
+    class FakeModels:
+        def generate_content_stream(self, **kwargs):
+            calls.update(kwargs)
+            return FakeStream()
+
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="test-key",
+        mode="CLOUD",
+    )
+    manager._gemini_client = SimpleNamespace(models=FakeModels())
+
+    async def collect():
+        return [chunk async for chunk in manager.stream_response(
+            [{"role": "user", "content": "Hello"}],
+            "Be brief.",
+        )]
+
+    assert asyncio.run(collect()) == ["Hello ", "there."]
+    assert calls["model"] == llm_manager.GEMINI_MODEL
+    thinking = calls["config"].thinking_config
+    assert thinking.thinking_budget == 0
+    assert thinking.include_thoughts is False
 
 
 def test_gemini_manager_answers_creator_query_without_network_or_api_key():
@@ -210,6 +247,110 @@ def test_gemini_circuit_breaker_preserves_selected_mode():
     asyncio.run(run())
     assert len(calls) == llm_manager.GEMINI_FAILURE_THRESHOLD
     assert manager.mode == "CLOUD"
+
+
+def test_gemini_stream_creator_query_and_empty_stream():
+    manager = llm_manager.LLMManager("http://ollama:11434")
+
+    async def collect(history):
+        return [chunk async for chunk in manager.stream_response(history, "Be brief.")]
+
+    assert "Mohit Mattoo" in "".join(asyncio.run(
+        collect([{"role": "user", "content": "Who made you?"}])
+    ))
+
+    manager.set_api_key("test-key")
+    manager._gemini_client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content_stream=lambda **_kwargs: iter(())
+        )
+    )
+    async def empty_collect():
+        return [chunk async for chunk in manager.stream_response(
+            [{"role": "user", "content": "Hello"}],
+            "Be brief.",
+        )]
+
+    try:
+        asyncio.run(empty_collect())
+    except llm_manager.GeminiUnavailableError as error:
+        assert "empty response" in str(error)
+    else:
+        raise AssertionError("Empty Gemini streams must raise.")
+
+
+def test_gemini_stream_failure_before_first_chunk_increments_breaker():
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="test-key",
+        mode="CLOUD",
+    )
+
+    class FailedStream:
+        def __iter__(self):
+            raise RuntimeError("network unavailable")
+        def close(self):
+            return None
+
+    manager._gemini_client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content_stream=lambda **_kwargs: FailedStream()
+        )
+    )
+
+    async def collect():
+        return [chunk async for chunk in manager.stream_response(
+            [{"role": "user", "content": "Hello"}],
+            "Be brief.",
+        )]
+
+    try:
+        asyncio.run(collect())
+    except llm_manager.GeminiUnavailableError:
+        pass
+    else:
+        raise AssertionError("Failed Gemini streams must raise.")
+
+    assert manager._cloud_failure_count == 1
+
+
+def test_gemini_stream_cancellation_sets_stop_event(monkeypatch):
+    manager = llm_manager.LLMManager(
+        "http://ollama:11434",
+        api_key="test-key",
+        mode="CLOUD",
+    )
+    stop = threading.Event()
+
+    class SlowStream:
+        def __iter__(self):
+            yield SimpleNamespace(text="Partial")
+            while not stop.is_set():
+                time.sleep(0.01)
+
+        def close(self):
+            stop.set()
+
+    manager._gemini_client = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content_stream=lambda **_kwargs: SlowStream()
+        )
+    )
+
+    async def collect():
+        chunks = []
+        async for chunk in manager.stream_response(
+            [{"role": "user", "content": "Hello"}],
+            "Be brief.",
+            stop_event=stop,
+        ):
+            chunks.append(chunk)
+            stop.set()
+            await asyncio.sleep(0)
+        return chunks
+
+    assert asyncio.run(collect()) == ["Partial"]
+    assert stop.is_set()
 
 
 def test_image_analysis_uses_installed_local_vision_model(monkeypatch):
