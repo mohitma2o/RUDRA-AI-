@@ -4,6 +4,9 @@ export class AudioPlayer {
   private currentSource: AudioBufferSourceNode | null = null;
   private generation = 0;
   private playing = false;
+  private scheduledSources: Set<AudioBufferSourceNode> = new Set();
+  private nextStartTime = 0;
+  private isScheduling = false;
 
   constructor(
     private readonly onSpeakingChange: (speaking: boolean) => void,
@@ -28,14 +31,16 @@ export class AudioPlayer {
   stop(): void {
     this.generation += 1;
     this.queue = [];
-    const source = this.currentSource;
-    this.currentSource = null;
-    this.playing = false;
-    if (source) {
+    for (const source of this.scheduledSources) {
       try {
         source.stop();
       } catch {}
     }
+    this.scheduledSources.clear();
+    this.currentSource = null;
+    this.playing = false;
+    this.isScheduling = false;
+    this.nextStartTime = 0;
     this.onSpeakingChange(false);
   }
 
@@ -47,7 +52,8 @@ export class AudioPlayer {
   }
 
   private async playNext(): Promise<void> {
-    if (this.playing || this.queue.length === 0) return;
+    if (this.isScheduling || this.queue.length === 0) return;
+    this.isScheduling = true;
     this.playing = true;
     this.onSpeakingChange(true);
     const generation = this.generation;
@@ -57,6 +63,8 @@ export class AudioPlayer {
     try {
       const context = this.getContext();
       if (context.state === 'suspended') await context.resume();
+      if (generation !== this.generation) return;
+      this.nextStartTime = Math.max(context.currentTime, this.nextStartTime);
 
       while (this.queue.length > 0 && generation === this.generation) {
         const queued = this.queue.shift();
@@ -77,26 +85,32 @@ export class AudioPlayer {
         source.buffer = audio;
         source.connect(context.destination);
         this.currentSource = source;
-        await new Promise<void>((resolve) => {
-          source.onended = () => resolve();
-          source.start();
-          if (!reportedPlaybackStart) {
-            reportedPlaybackStart = true;
-            const perceivedMs = this.vadEndAt === null
-              ? Math.max(0, Math.round(performance.now() - playbackStart))
-              : Math.max(0, Math.round(performance.now() - this.vadEndAt));
-            this.onPlaybackStarted(turn, perceivedMs);
+        this.scheduledSources.add(source);
+        source.onended = () => {
+          this.scheduledSources.delete(source);
+          if (generation === this.generation && this.scheduledSources.size === 0) {
+            this.currentSource = null;
+            this.playing = false;
+            this.nextStartTime = 0;
+            this.onSpeakingChange(false);
           }
-        });
-        if (generation === this.generation) this.currentSource = null;
+        };
+        source.start(this.nextStartTime);
+        this.nextStartTime += audio.duration;
+        if (!reportedPlaybackStart) {
+          reportedPlaybackStart = true;
+          const perceivedMs = this.vadEndAt === null
+            ? Math.max(0, Math.round(performance.now() - playbackStart))
+            : Math.max(0, Math.round(performance.now() - this.vadEndAt));
+          this.onPlaybackStarted(turn, perceivedMs);
+        }
       }
     } catch (error) {
       this.onError(error);
     } finally {
-      if (generation === this.generation) {
-        this.currentSource = null;
-        this.playing = false;
-        this.onSpeakingChange(false);
+      this.isScheduling = false;
+      if (generation === this.generation && this.queue.length > 0) {
+        void this.playNext();
       }
     }
   }

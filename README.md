@@ -247,6 +247,15 @@ npm run dev
 ```
 *This starts Vite and Electron. Electron reserves a loopback port, starts the FastAPI backend with a per-launch token, and restarts it if it exits.*
 
+Before a demo, run:
+```powershell
+python scripts\demo_check.py
+```
+The preflight reports backend, frontend, STT, Edge TTS, offline fallback,
+Ollama, Gemini key, and explicitly untested microphone status. It exits
+nonzero for backend/front-end/STT/Ollama failures; a live microphone and
+provider round trip can still require manual confirmation.
+
 Say **“Open Notepad”**, **“Set volume to 50%”**, **“Lock PC”**, or
 **“Take a screenshot”** for direct desktop actions. **“Take a photo”** captures
 a webcam image in `Pictures\Rudra`; camera access depends on Windows privacy
@@ -300,7 +309,7 @@ desktop TypeScript.
 
 At this checkpoint, automated verification is:
 
-- Python: 158 passed, 1 skipped
+- Python: 173 passed, 1 skipped
 - Electron logger: 2 passed
 - Frontend/Electron production build: passed
 

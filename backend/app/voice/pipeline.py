@@ -129,6 +129,8 @@ KOKORO_VOICES = {
 _KOKORO_PIPELINES: dict[str, object] = {}
 _KOKORO_LOCK = threading.Lock()
 _NETWORK_STATUS: tuple[float, bool] | None = None
+PHRASE_TTS_CACHE: dict[tuple[str, str], tuple[bytes, str]] = {}
+PHRASE_TTS_CACHE_LIMIT = 64
 LAST_TURN_TIMELINES: deque = deque(maxlen=20)
 
 TIMELINE_MARK_ORDER = (
@@ -287,14 +289,25 @@ def _synthesize_system_voice(text: str, lang: str) -> bytes:
 
 async def synth(text: str, voice: str, lang: str) -> tuple[bytes, str]:
     """Try Edge TTS first, then local neural/system voices."""
+    cache_key = (text.strip().casefold(), voice)
+    cached = PHRASE_TTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     if await _edge_tts_online():
         try:
             data = await synth_edge(text, voice)
             if data:
+                if len(PHRASE_TTS_CACHE) >= PHRASE_TTS_CACHE_LIMIT:
+                    PHRASE_TTS_CACHE.pop(next(iter(PHRASE_TTS_CACHE)))
+                PHRASE_TTS_CACHE[cache_key] = (data, "audio/mpeg")
                 return data, "audio/mpeg"
         except Exception as exc:
             print(f"[TTS] Edge TTS failed ({type(exc).__name__}); trying offline speech.")
     data = await offline_tts(text, lang)
+    if data:
+        if len(PHRASE_TTS_CACHE) >= PHRASE_TTS_CACHE_LIMIT:
+            PHRASE_TTS_CACHE.pop(next(iter(PHRASE_TTS_CACHE)))
+        PHRASE_TTS_CACHE[cache_key] = (data, "audio/wav")
     return data, "audio/wav"
 
 

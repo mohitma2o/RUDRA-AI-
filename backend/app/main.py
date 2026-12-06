@@ -153,6 +153,15 @@ app.add_middleware(
 async def _startup() -> None:
     # Load & warm STT in background thread
     threading.Thread(target=stt_module.warm_up, daemon=True).start()
+    async def _precache_demo_phrases():
+        phrases = (
+            ("Hello. I'm ready.", "en", VOICES["en"]),
+            ("नमस्ते। मैं तैयार हूँ।", "hi", VOICES["hi"]),
+            ("ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ। ਮੈਂ ਤਿਆਰ ਹਾਂ।", "pa", VOICES["pa"]),
+        )
+        for text, lang, voice in phrases:
+            await synth(text, voice, lang)
+    asyncio.create_task(_precache_demo_phrases())
 
     config = _load_config()
     restored = str(config.get("llm_engine_mode", "CLOUD")).upper()
@@ -1160,7 +1169,7 @@ async def ws_voice(ws: WebSocket) -> None:
                 if msg_type == "utterance":
                     # Next frame will be binary PCM
                     pending_meta = msg
-                    await session.send_json({"type": "state", "state": "listening"})
+                    await session.send_json({"type": "state", "state": "thinking"})
 
                 elif msg_type == "text":
                     await session.process_text(msg)

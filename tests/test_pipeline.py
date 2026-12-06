@@ -95,6 +95,26 @@ def test_offline_tts_uses_system_voice_when_kokoro_is_unavailable(monkeypatch):
     assert asyncio.run(pipeline.offline_tts("नमस्ते", "hi")) == "hi:नमस्ते".encode()
 
 
+def test_phrase_tts_cache_hit_and_miss(monkeypatch):
+    pipeline.PHRASE_TTS_CACHE.clear()
+    calls = []
+
+    async def edge_online():
+        return True
+
+    async def edge(text, voice):
+        calls.append((text, voice))
+        return b"mp3"
+
+    monkeypatch.setattr(pipeline, "_edge_tts_online", edge_online)
+    monkeypatch.setattr(pipeline, "synth_edge", edge)
+
+    first = asyncio.run(pipeline.synth("Opening Chrome", "en-voice", "en"))
+    second = asyncio.run(pipeline.synth("  OPENING CHROME  ", "en-voice", "en"))
+    assert first == second == (b"mp3", "audio/mpeg")
+    assert calls == [("Opening Chrome", "en-voice")]
+
+
 def test_synth_skips_edge_tts_when_offline(monkeypatch):
     async def offline():
         return False

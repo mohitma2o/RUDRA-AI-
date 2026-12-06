@@ -36,6 +36,7 @@ export function useVoicePipeline() {
       (turn, elapsedMs) => {
         const socket = wsRef.current;
         if (socket?.readyState === WebSocket.OPEN) {
+          useVoiceStore.getState().setState('thinking');
           socket.send(JSON.stringify({
             type: 'playback_started',
             turn,

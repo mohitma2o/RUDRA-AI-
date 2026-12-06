@@ -1,5 +1,41 @@
 # Agent Work Progress
 
+## FINAL-F2/F3/F4/F5/F6 — Demo readiness pass
+
+- At VAD end the renderer now sets `thinking` immediately and the server sends
+  the same state when receiving the utterance frame.
+- Added scheduled gapless audio playback with a generation counter and
+  back-to-back `AudioContext` scheduling.
+- Added an in-memory TTS phrase cache and startup precache for English, Hindi,
+  and Punjabi demo greetings.
+- Added `scripts/demo_check.py` and README usage. The script reports backend,
+  frontend, STT, Edge TTS, fallback, Ollama, Gemini, and microphone limits.
+- Created [DEMO.md](/C:/Users/ADMIN/Documents/GitHub/RUDRA-AI-/DEMO.md) with
+  prerequisites, demo flow, fallback plan, and known limits.
+- README now includes the preflight command and softens live measurement claims.
+- Scripture retrieval exists only in the retained legacy tray app. The current
+  Electron/FastAPI backend does not wire scripture retrieval into replies, so
+  scripture-grounded demo answers are intentionally not claimed.
+- Packaging remains unverified on a clean Windows machine or VM; the demo uses
+  the verified development run and is not claiming installer readiness.
+- Live microphone, physical barge-in, real Edge/Gemini/Ollama round trips,
+  gaplessness on stage hardware, and clean-machine packaging remain unverified.
+
+Final verification:
+- `python -m pytest tests -q`: 174 passed, 1 skipped, 16 subtests passed.
+- `npm run test:electron`: 2 passed.
+- `npm run build`: passed.
+- `python scripts/demo_check.py`: backend and frontend were stopped, while STT,
+  Edge, offline fallback, and the Ollama voice model were present; Gemini live
+  validation rejected the saved key. Microphone remains unverified.
+
+### Demo risk list
+1. **Gemini key/API:** live Cloud is blocked until a valid key is entered.
+2. **Live microphone/audio:** physical capture and TTS gap/barge-in behavior
+   remain untested.
+3. **Ollama startup/model:** local switching and warm-up need a live Ollama
+   process; use Cloud or typed input as fallback.
+
 ## FINAL-F1 — Reliable engine switching
 
 - Made the backend the engine-mode authority and added `engine_switch`
